@@ -1,0 +1,87 @@
+name: macos x86 unsigned dmg
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-apple-darwin
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - name: Restore build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: unsigned-macos-x86_64-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            unsigned-macos-x86_64-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-
+            unsigned-macos-x86_64-1.95.0-zig0.16.0-
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
+      - name: Build and pack (x86_64-apple-darwin)
+        run: scripts/package x86_64-apple-darwin
+      - name: Verify Intel binary
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf dist/herdr-app-macos-x86_64.tar.gz -C "$tmp"
+          bin="$tmp/Herdr.app/Contents/MacOS/Herdr"
+          lipo "$bin" -verify_arch x86_64
+          if lipo "$bin" -verify_arch arm64; then echo "unexpected arm64 slice"; exit 1; fi
+          arch -x86_64 "$bin" --version
+      - name: Build unsigned DMG
+        run: |
+          brew install create-dmg
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/source"
+          tar -xzf dist/herdr-app-macos-x86_64.tar.gz -C "$tmp/source"
+          # ad-hoc sign so it at least passes Gatekeeper's basic check (no notarization)
+          codesign --force --sign - "$tmp/source/Herdr.app" || true
+          mkdir -p dist
+          # create-dmg handles Finder layout on CI runners
+          tiffutil -cathidpicheck distribution/macos/dmg/background.png distribution/macos/dmg/background@2x.png -out "$tmp/background.tiff" || cp distribution/macos/dmg/background.png "$tmp/background.tiff"
+          create-dmg --volname Herdr --volicon assets/icons/Herdr.icns \
+            --window-size 660 400 --background "$tmp/background.tiff" \
+            --icon-size 128 --icon Herdr.app 165 190 --hide-extension Herdr.app \
+            --app-drop-link 495 190 "dist/Herdr-x86_64-unsigned.dmg" "$tmp/source"
+          ls -lh dist/
+      - name: Note the sources the cache was built from
+        run: scripts/ci-sources record || true
+      - name: Save build cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: unsigned-macos-x86_64-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: herdr-app-macos-x86_64-unsigned
+          path: |
+            dist/herdr-app-macos-x86_64.tar.gz
+            dist/Herdr-x86_64-unsigned.dmg
+          if-no-files-found: error
+          retention-days: 7
