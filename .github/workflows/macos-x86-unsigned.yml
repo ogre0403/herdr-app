@@ -1,6 +1,13 @@
-name: macos x86 unsigned dmg
+name: macos unsigned dmg
 on:
   workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architecture to build"
+        required: false
+        default: "both"
+        type: choice
+        options: ["both", "arm64", "x86_64"]
 
 permissions:
   contents: read
@@ -9,22 +16,36 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # short = package output (aarch64), arch = lipo name (arm64), input = workflow_dispatch choice
+          - { target: aarch64-apple-darwin, short: aarch64, arch: arm64, input: arm64 }
+          - { target: x86_64-apple-darwin, short: x86_64, arch: x86_64, input: x86_64 }
     defaults:
       run:
         shell: bash
     steps:
+      - name: Skip if not selected
+        if: inputs.arch != 'both' && inputs.arch != matrix.input
+        run: echo "Skipping ${{ matrix.target }} for arch=${{ inputs.arch }}" && exit 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         with:
           submodules: true
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         with:
           toolchain: 1.95.0
-          targets: x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         with:
           version: 0.16.0
       - name: Restore build cache
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -32,43 +53,51 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: unsigned-macos-x86_64-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: unsigned-macos-${{ matrix.short }}-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            unsigned-macos-x86_64-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-
-            unsigned-macos-x86_64-1.95.0-zig0.16.0-
+            unsigned-macos-${{ matrix.short }}-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-
+            unsigned-macos-${{ matrix.short }}-1.95.0-zig0.16.0-
       - name: Keep unchanged sources fresh
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         run: scripts/ci-sources restore
-      - name: Build and pack (x86_64-apple-darwin)
-        run: scripts/package x86_64-apple-darwin
-      - name: Verify Intel binary
+      - name: Build and pack (${{ matrix.target }})
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
+        run: scripts/package ${{ matrix.target }}
+      - name: Verify binary
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         run: |
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          tar -xzf dist/herdr-app-macos-x86_64.tar.gz -C "$tmp"
+          tar -xzf dist/herdr-app-macos-${{ matrix.short }}.tar.gz -C "$tmp"
           bin="$tmp/Herdr.app/Contents/MacOS/Herdr"
-          lipo "$bin" -verify_arch x86_64
-          if lipo "$bin" -verify_arch arm64; then echo "unexpected arm64 slice"; exit 1; fi
-          arch -x86_64 "$bin" --version
+          lipo "$bin" -verify_arch ${{ matrix.arch }}
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            if lipo "$bin" -verify_arch arm64; then echo "unexpected arm64 slice"; exit 1; fi
+            arch -x86_64 "$bin" --version
+          else
+            "$bin" --version
+          fi
       - name: Build unsigned DMG
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         run: |
           brew install create-dmg
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           mkdir -p "$tmp/source"
-          tar -xzf dist/herdr-app-macos-x86_64.tar.gz -C "$tmp/source"
-          # ad-hoc sign so it at least passes Gatekeeper's basic check (no notarization)
+          tar -xzf dist/herdr-app-macos-${{ matrix.short }}.tar.gz -C "$tmp/source"
           codesign --force --sign - "$tmp/source/Herdr.app" || true
           mkdir -p dist
-          # create-dmg handles Finder layout on CI runners
           tiffutil -cathidpicheck distribution/macos/dmg/background.png distribution/macos/dmg/background@2x.png -out "$tmp/background.tiff" || cp distribution/macos/dmg/background.png "$tmp/background.tiff"
           create-dmg --volname Herdr --volicon assets/icons/Herdr.icns \
             --window-size 660 400 --background "$tmp/background.tiff" \
             --icon-size 128 --icon Herdr.app 165 190 --hide-extension Herdr.app \
-            --app-drop-link 495 190 "dist/Herdr-x86_64-unsigned.dmg" "$tmp/source"
+            --app-drop-link 495 190 "dist/Herdr-${{ matrix.short }}-unsigned.dmg" "$tmp/source"
           ls -lh dist/
       - name: Note the sources the cache was built from
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         run: scripts/ci-sources record || true
       - name: Save build cache
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -76,12 +105,13 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: unsigned-macos-x86_64-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: unsigned-macos-${{ matrix.short }}-1.95.0-zig0.16.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.arch == 'both' || inputs.arch == matrix.input
         with:
-          name: herdr-app-macos-x86_64-unsigned
+          name: herdr-app-macos-${{ matrix.short }}-unsigned
           path: |
-            dist/herdr-app-macos-x86_64.tar.gz
-            dist/Herdr-x86_64-unsigned.dmg
+            dist/herdr-app-macos-${{ matrix.short }}.tar.gz
+            dist/Herdr-${{ matrix.short }}-unsigned.dmg
           if-no-files-found: error
           retention-days: 7
