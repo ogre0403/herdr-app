@@ -2289,7 +2289,13 @@ impl AppWindow {
         let machines = self.documents.iter().map(|(name, slot)| json!({
             "name": (!name.is_empty()).then_some(name), "layout": slot.layout(),
         })).collect();
+        let target = crate::remote::current_installed_target().unwrap_or_else(crate::remote::current_target);
+        let remote = match target {
+            crate::remote::ConnectedTarget::Local => Value::Null,
+            crate::remote::ConnectedTarget::Remote(ref entry) => json!({ "name": entry.name(), "kind": entry.kind() }),
+        };
         let mut changed = mods::publish_machines(Value::Array(machines));
+        changed |= mods::publish_remote(remote);
         changed |= mods::publish_spaces(Value::Array(spaces));
         changed |= mods::publish_agents(Value::Array(agents));
         changed |= mods::publish_panes(Value::Array(panes));
@@ -10635,5 +10641,64 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    #[test]
+    fn empty_core_target_switches_refresh_remote_mods() {
+        in_own_process("remote_snapshot_refreshes_mods");
+    }
+
+    #[gpui::test]
+    fn remote_snapshot_refreshes_mods(cx: &mut gpui::TestAppContext) {
+        use crate::remote::ConnectedTarget;
+        use crate::settings::RemoteEntry;
+        use serde_json::json;
+        if !running_alone("remote_snapshot_refreshes_mods") {
+            return;
+        }
+        let probe = r#"import { View, div } from "gpui-kit";
+import { remote, setShared } from "herdr";
+export default class Probe extends View {
+  render() {
+    this.renders = (this.renders ?? 0) + 1;
+    setShared("probe.remote", [this.renders, remote.current()]);
+    return div();
+  }
+}
+"#;
+        let (view, cx) = open_window(cx, "remote-probe", probe, json!({
+            "id": "root", "type": "block", "content": { "mod": "remote-probe" }
+        }));
+        cx.run_until_parked();
+        let initial = crate::mods::shared("probe.remote").unwrap();
+        let base = initial[0].as_u64().unwrap();
+        assert!(base >= 1);
+        assert_eq!(initial[1], json!(null));
+
+        let core = crate::hc::offline();
+        let ssh = RemoteEntry::Ssh {
+            name: "prod".into(),
+            host: "example.com".into(),
+            port: 22,
+            user: "alice".into(),
+            key: "~/.ssh/id_ed25519".into(),
+        };
+        let docker = RemoteEntry::Docker {
+            name: "dev-box".into(),
+            container: "dev-container".into(),
+            user: None,
+        };
+
+        for (target, expected) in [
+            (ConnectedTarget::Remote(ssh.clone()), json!([base + 1, { "name": "prod", "kind": "ssh" }])),
+            (ConnectedTarget::Remote(ssh), json!([base + 1, { "name": "prod", "kind": "ssh" }])),
+            (ConnectedTarget::Remote(docker), json!([base + 2, { "name": "dev-box", "kind": "docker" }])),
+            (ConnectedTarget::Local, json!([base + 3, null])),
+        ] {
+            crate::remote::set_installed_connection(&core, target);
+            view.update_in(cx, |this, _, cx| this.publish_model(cx));
+            cx.run_until_parked();
+            assert_eq!(crate::mods::shared("probe.remote"), Some(expected));
+        }
     }
 }

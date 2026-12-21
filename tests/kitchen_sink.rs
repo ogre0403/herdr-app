@@ -293,6 +293,7 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         ("feedbackPasteImage", Value::Null),
         ("feedbackAttachImages", json!([])),
         ("feedbackClearImages", Value::Null),
+        ("remote.current", Value::Null),
         ("remote.load", json!({ "remotes": [], "docker_remotes": [], "entries": [], "active_remote": null, "remote_errors": [], "active_remote_error": null })),
     ];
 

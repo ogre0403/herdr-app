@@ -747,6 +747,7 @@ pub struct Snapshot {
     unavailable_layout_options: Value,
     pub spaces: Value,
     pub machines: Value,
+    pub remote: Value,
     pub agents: Value,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
     pub panes: Value,
@@ -762,7 +763,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), remote: Value::Null, agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
     }
 }
 
@@ -811,6 +812,9 @@ pub fn publish_unavailable_layout_options(v: Value) -> bool {
 }
 pub fn publish_machines(v: Value) -> bool {
     publish("machines", |s| (std::mem::replace(&mut s.machines, v.clone()), v))
+}
+pub fn publish_remote(v: Value) -> bool {
+    publish("remote", |s| (std::mem::replace(&mut s.remote, v.clone()), v))
 }
 pub fn publish_spaces(v: Value) -> bool {
     publish("spaces", |s| (std::mem::replace(&mut s.spaces, v.clone()), v))
@@ -1613,6 +1617,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 Ok(HostValue::Null)
             })
         })
+        .function("remote.current", reader(reads.clone(), "remote", |s| &s.remote))
         .function("remote.load", |_| {
             let choices = crate::settings::load_connection_choices().map_err(|e| HostError::new(e))?;
             Ok(to_host(&remote_load_value(choices)))
@@ -2458,6 +2463,56 @@ mod tests {
             assert!(!snapshot_changed(1));
             drop(reads);
             assert!(!snapshot_changed(1));
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn remote_snapshots_refresh_readers_across_target_transitions() {
+        std::thread::spawn(|| {
+            assert_eq!(Snapshot::default().remote, Value::Null);
+            let remote_reads = Rc::new(RefCell::new(LiveReads::default()));
+            let space_reads = Rc::new(RefCell::new(LiveReads::default()));
+            LIVE_READS.with_borrow_mut(|copies| {
+                copies.insert(1, Rc::downgrade(&remote_reads));
+                copies.insert(2, Rc::downgrade(&space_reads));
+            });
+            assert_eq!(read(&remote_reads, "remote", |s| &s.remote), HostValue::Null);
+            read(&space_reads, "spaces", |s| &s.spaces);
+            read(&space_reads, "machines", |s| &s.machines);
+            assert!(!snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+
+            // Null -> Null is a no-op.
+            assert!(!publish_remote(Value::Null));
+            assert!(!snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+
+            // Local -> SSH remote with unchanged spaces/machines.
+            let ssh = json!({ "name": "prod", "kind": "ssh" });
+            assert!(publish_remote(ssh.clone()));
+            assert!(snapshot_changed(1));
+            assert!(!snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+            assert_eq!(read(&remote_reads, "remote", |s| &s.remote), to_host(&ssh));
+
+            // Same remote does not bump revision.
+            assert!(!publish_remote(ssh));
+            assert!(!snapshot_changed(1));
+
+            // SSH remote -> different Docker remote.
+            let docker = json!({ "name": "dev-box", "kind": "docker" });
+            assert!(publish_remote(docker.clone()));
+            assert!(snapshot_changed(1));
+            assert!(!snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+            assert_eq!(read(&remote_reads, "remote", |s| &s.remote), to_host(&docker));
+
+            // Remote -> Local.
+            assert!(publish_remote(Value::Null));
+            assert!(snapshot_changed(1));
+            assert!(!snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+            assert_eq!(read(&remote_reads, "remote", |s| &s.remote), HostValue::Null);
         }).join().unwrap();
     }
 

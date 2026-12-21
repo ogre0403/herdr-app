@@ -497,6 +497,7 @@ export default class KitchenSink extends View {
       await pickFiles({ prompt: "Pick", multiple: true });
       await feedbackPickImages();
       await sendFeedback(preview.body, []);
+      void remote.current();
       void remote.load();
       remote.reconnectNow();
       await remote.listDockerContainers();

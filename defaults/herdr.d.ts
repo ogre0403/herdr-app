@@ -579,6 +579,8 @@ export interface FolderWatch extends Promise<string[]> {
 }
 
 export namespace remote {
+  /** The live connected core target (`{ name, kind }`), or null when connected locally. Live. */
+  export function current(): { name: string; kind: "ssh" | "docker" } | null;
   /** Tests an SSH or Docker remote by running `hc --version`. Returns version on success. */
   export function testConnection(entry: { kind?: "ssh"; name: string; host: string; port: number; user: string; key: string } | { kind: "docker"; name: string; container: string; user?: string | null }, options?: { timeoutMs?: number }): Promise<{ ok: true; version: string } | { ok: false; error: string }>;
   export function saveRemote(entry: { kind?: "ssh"; name: string; host: string; port: number; user: string; key: string } | { kind: "docker"; name: string; container: string; user?: string | null }, originalName?: string | null, options?: { createOnly?: boolean }): Promise<{ error?: string }>;

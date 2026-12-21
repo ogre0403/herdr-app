@@ -157,6 +157,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("props".into(), props),
         ("checking".into(), json!(false)),
         ("machines".into(), json!([{ "name": null, "layout": "ready" }])),
+        ("remote.current".into(), Value::Null),
         ("spaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null),
         ("layout".into(), serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap()),
         ("layoutOptions".into(), json!({})),
@@ -660,6 +661,129 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         values.insert("checking".into(), json!(true));
         let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
         assert!(tree.contains(expected), "{tree}");
+    }
+}
+
+#[gpui::test]
+fn sidebar_and_status_mods_distinguish_local_ssh_and_docker_remote_cores(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    let local_space_only = json!([{
+        "id": "s1", "index": 1, "name": "Local", "folder": "/fixture/project",
+        "machine": null, "branch": "main", "active": true, "status": "working",
+        "tabs": [{ "id": "tab1", "index": 1, "name": "Build", "active": true, "status": "working", "panes": 1, "zoomed": false, "settled": false, "settled_at": null, "changed_at": null, "working_since": null }]
+    }]);
+
+    // 1. Local with no machines: flat space list, no primary core header.
+    for entry in ["mods/sheet-side", "mods/spaces"] {
+        let mut values = fixture(false, json!({"part": "spaces"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("spaces".into(), local_space_only.clone());
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        assert!(tree.contains("Local"), "{entry}: {tree}");
+        assert!(!tree.contains("This computer"), "{entry}: {tree}");
+        assert!(!tree.contains("monitor.svg"), "{entry}: {tree}");
+    }
+
+    // 2. Local with machines: "This computer" + monitor.svg, sub-machine + server.svg.
+    for entry in ["mods/sheet-side", "mods/spaces"] {
+        let mut values = fixture(true, json!({"part": "spaces"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        assert!(tree.contains("This computer"), "{entry}: {tree}");
+        assert!(tree.contains("monitor.svg"), "{entry}: {tree}");
+        assert!(tree.contains("server.svg"), "{entry}: {tree}");
+    }
+
+    // 3. SSH remote without machines (empty): remote name + network.svg + "New space there".
+    for entry in ["mods/sheet-side", "mods/spaces"] {
+        let mut values = fixture(false, json!({"part": "spaces"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("remote.current".into(), json!({"name": "prod", "kind": "ssh"}));
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        assert!(tree.contains("prod"), "{entry}: {tree}");
+        assert!(tree.contains("network.svg"), "{entry}: {tree}");
+        assert!(tree.contains("New space there"), "{entry}: {tree}");
+        assert!(!tree.contains("This computer"), "{entry}: {tree}");
+        assert!(!tree.contains("monitor.svg"), "{entry}: {tree}");
+    }
+
+    // 4. Docker remote with machines: remote name + box.svg + sub-machine server.svg.
+    for entry in ["mods/sheet-side", "mods/spaces"] {
+        let mut values = fixture(true, json!({"part": "spaces"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("remote.current".into(), json!({"name": "dev-box", "kind": "docker"}));
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        assert!(tree.contains("dev-box"), "{entry}: {tree}");
+        assert!(tree.contains("box.svg"), "{entry}: {tree}");
+        assert!(tree.contains("server.svg"), "{entry}: {tree}");
+        assert!(!tree.contains("This computer"), "{entry}: {tree}");
+        assert!(!tree.contains("monitor.svg"), "{entry}: {tree}");
+    }
+
+    // 5. sheet-side footer (primary remote core & sub-machine active space) + machines menu.
+    {
+        let mut values = fixture(true, json!({"part": "foot"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("remote.current".into(), json!({"name": "prod", "kind": "ssh"}));
+        let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
+        assert!(tree.contains("prod"), "{tree}");
+        assert!(tree.contains("network.svg"), "{tree}");
+        assert!(!tree.contains("This computer"), "{tree}");
+        assert!(!tree.contains("monitor.svg"), "{tree}");
+    }
+    {
+        let mut values = fixture(true, json!({"part": "foot"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("remote.current".into(), json!({"name": "prod", "kind": "ssh"}));
+        if let Some(spaces) = values.get_mut("spaces").and_then(Value::as_array_mut) {
+            spaces[0]["active"] = json!(false);
+            spaces[1]["active"] = json!(true);
+        }
+        let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
+        assert!(tree.contains("remote"), "{tree}");
+        assert!(tree.contains("server.svg"), "{tree}");
+        assert!(!tree.contains("prod"), "{tree}");
+    }
+    {
+        let mut values = fixture(true, json!({"menu": "machines"}), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        values.insert("remote.current".into(), json!({"name": "dev-box", "kind": "docker"}));
+        let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
+        assert!(tree.contains("dev-box"), "{tree}");
+        assert!(tree.contains("box.svg"), "{tree}");
+        assert!(tree.contains("remote"), "{tree}");
+        assert!(tree.contains("server.svg"), "{tree}");
+        assert!(!tree.contains("This computer"), "{tree}");
+    }
+
+    // 6. workspace-status: local, remote primary, sub-machine.
+    {
+        let values = fixture(true, props(), updates("current", "current"));
+        let tree = describe_with_values(cx, &staged, "mods/workspace-status", values, None).unwrap();
+        assert!(tree.contains("This computer"), "{tree}");
+        assert!(tree.contains("monitor.svg"), "{tree}");
+    }
+    {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("remote.current".into(), json!({"name": "prod", "kind": "ssh"}));
+        let tree = describe_with_values(cx, &staged, "mods/workspace-status", values, None).unwrap();
+        assert!(tree.contains("prod"), "{tree}");
+        assert!(tree.contains("network.svg"), "{tree}");
+        assert!(!tree.contains("This computer"), "{tree}");
+    }
+    {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("remote.current".into(), json!({"name": "dev-box", "kind": "docker"}));
+        if let Some(spaces) = values.get_mut("spaces").and_then(Value::as_array_mut) {
+            spaces[0]["active"] = json!(false);
+            spaces[1]["active"] = json!(true);
+        }
+        let tree = describe_with_values(cx, &staged, "mods/workspace-status", values, None).unwrap();
+        assert!(tree.contains("remote"), "{tree}");
+        assert!(tree.contains("server.svg"), "{tree}");
+        assert!(!tree.contains("dev-box"), "{tree}");
     }
 }
 

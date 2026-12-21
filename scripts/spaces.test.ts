@@ -7,18 +7,20 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace(/^import .*;\n/gm, "").replace("export default class Spaces", "class Spaces").replace(/^export /gm, "");
 
 type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean };
+type RemoteTarget = { name: string; kind: "ssh" | "docker" } | null;
 function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>) {
   const calls: string[][] = [];
   const tasks: Promise<unknown>[] = [];
   const availability = [{ name: null as string | null, layout: "ready" }];
   const moves: { id: string; index: number }[] = [];
   const handlers: Record<string, (...args: any[]) => void> = {};
-  const env = { layout: null as unknown };
+  const env = { layout: null as unknown, remote: null as RemoteTarget };
   // The list's scroll position: the requests the view makes are what the sidebar would scroll by.
   const ScrollHandle = { new: () => ({ calls: [] as number[], scroll_to_item(index: number) { this.calls.push(index); } }) };
   const theme = () => new Proxy({}, { get: () => "#000000" });
   const tracked: unknown[] = [];
   const labels: string[] = [];
+  const svgs: string[] = [];
   const element: any = new Proxy({}, { get: (_, method) => (...args: any[]) => {
     if (String(method).startsWith("on_")) handlers[String(method)] = args.at(-1);
     if (method === "track_scroll") tracked.push(args[0]);
@@ -26,7 +28,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
     if (method === "child" && typeof args[0] === "string") labels.push(args[0]);
     return element;
   } });
-  const Spaces = new Function("View", "hc", "localStorage", "spaces", "panes", "run", "v_flex", "h_flex", "div", "svg", "shared", "machines", "exec", "window", "watchFolder", "ScrollHandle", "theme", "layout", "setShared", `${source}; return Spaces;`)(
+  const Spaces = new Function("View", "hc", "localStorage", "spaces", "panes", "run", "v_flex", "h_flex", "div", "svg", "shared", "machines", "exec", "window", "watchFolder", "ScrollHandle", "theme", "layout", "setShared", "remoteApi", `${source}; return Spaces;`)(
     class {},
     async (args: string[]) => {
       calls.push(args);
@@ -40,15 +42,16 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
       expect(name).toBe("space.move");
       moves.push(args);
     },
-    ...Array(4).fill(() => element), () => null, () => availability, execGit, () => ({ active: true }), watch,
-    ScrollHandle, theme, () => env.layout, () => {},
+    () => element, () => element, () => element, (path: string) => { svgs.push(path); return element; },
+    () => null, () => availability, execGit, () => ({ active: true }), watch,
+    ScrollHandle, theme, () => env.layout, () => {}, { current: () => env.remote },
   );
   const view = new Spaces();
   view.reconnecting = {};
   view.folded = new Set(["cloud"]);
   view.refreshMachines = () => {};
   const cx = { timer: { every() {} }, notify() {}, spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); } };
-  return { view, calls, tasks, cx, storage, moves, handlers, snapshot, availability, env, tracked, labels };
+  return { view, calls, tasks, cx, storage, moves, handlers, snapshot, availability, env, tracked, labels, svgs };
 }
 
 test("git grouping reads refs for normal, detached, unborn and bare worktrees", async () => {
@@ -592,4 +595,43 @@ test("space rows keep the full label and omit matching git details after an emoj
   expect(rowLabels("🐼 Herdr-App")).toEqual(["🐼", "🐼 Herdr-App", "topic", "↑2"]);
   expect(rowLabels("✌🏻 topic")).toEqual(["✌🏻", "✌🏻 topic", "herdr-app", "↑2"]);
   expect(rowLabels("🐼 topic", "└─")).toEqual(["🐼 topic", "↑2"]);
+});
+
+test("remote cores always render their own header and shift activeAt even without sub-machines", () => {
+  // Local without sub-machines: flat list, no primary header.
+  const local = withHandle(scrollHarness(spaceList(["a", "b", "c"], "c")));
+  local.view.render();
+  expect(local.view.scroll.calls).toEqual([2]);
+  expect(local.labels).not.toContain("This computer");
+  expect(local.svgs).not.toContain("mods/workspace-chrome/monitor.svg");
+
+  // SSH remote without sub-machines: renders remote header with network icon and shifts activeAt by 1.
+  const ssh = withHandle(scrollHarness(spaceList(["a", "b", "c"], "c")));
+  ssh.env.remote = { name: "prod", kind: "ssh" };
+  ssh.view.render();
+  expect(ssh.view.scroll.calls).toEqual([3]);
+  expect(ssh.labels).toContain("prod");
+  expect(ssh.labels).not.toContain("This computer");
+  expect(ssh.svgs).toContain("mods/workspace-chrome/network.svg");
+  expect(ssh.svgs).not.toContain("mods/workspace-chrome/monitor.svg");
+
+  // Empty SSH remote without sub-machines: still renders header and New space there.
+  const emptySsh = withHandle(scrollHarness([]));
+  emptySsh.env.remote = { name: "prod", kind: "ssh" };
+  emptySsh.view.render();
+  expect(emptySsh.view.scroll.calls).toEqual([]);
+  expect(emptySsh.labels).toContain("prod");
+  expect(emptySsh.labels).toContain("New space there");
+  expect(emptySsh.svgs).toContain("mods/workspace-chrome/network.svg");
+
+  // Docker remote with sub-machines: renders box icon for primary core and server icon for sub-machine.
+  const docker = withHandle(scrollHarness(spaceList(["a", "b", "r1", "r2"], "r2", ["r1", "r2"])));
+  docker.env.remote = { name: "dev-box", kind: "docker" };
+  docker.view.render();
+  expect(docker.view.scroll.calls).toEqual([5]);
+  expect(docker.labels).toContain("dev-box");
+  expect(docker.labels).toContain("cloud");
+  expect(docker.labels).not.toContain("This computer");
+  expect(docker.svgs).toContain("mods/workspace-chrome/box.svg");
+  expect(docker.svgs).toContain("mods/workspace-chrome/server.svg");
 });

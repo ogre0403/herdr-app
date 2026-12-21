@@ -1418,6 +1418,8 @@ All of it is in `herdr.d.ts`. In short:
   machine, branch), `machines()` (name, null for this computer; layout:
   `loading`, `ready`, or `unavailable` on this connection; loading ends on
   the first read even if it fails, and offline machines are unavailable),
+  `remote.current()` (`{ name, kind }` for the live connected SSH or Docker
+  remote core, or `null` when local),
   `agents()` (status, app, space, tab, pinned, focused and `since`, which is
   null when the initial time is unknown and stays the same when looking at a
   "done" agent on any Herdr client turns it "idle"), `terminals()` (every core
