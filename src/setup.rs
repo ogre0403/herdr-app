@@ -45,7 +45,7 @@ impl Need {
 
 #[cfg(test)]
 mod tests {
-    use super::{Need, RemoteFormKind, format_remote_fix_command, remote_form_from_choices};
+    use super::{Need, RemoteFormKind, format_remote_fix_command_for_shell, remote_form_from_choices};
     use crate::settings::{ConnectionChoices, RemoteEntry, RemoteEntryError};
 
     #[test]
@@ -62,33 +62,136 @@ mod tests {
     }
 
     #[test]
-    fn remote_fix_command_formats_ssh_and_docker_targets() {
+    fn remote_fix_command_formats_ssh_docker_and_ssh_docker_targets() {
         let ssh = RemoteEntry::Ssh {
             name: "prod".into(),
             host: "example.com".into(),
             port: 2222,
             user: "alice".into(),
-            key: "~/.ssh/id_rsa".into(),
+            key: Some("~/.ssh/id_rsa".into()),
         };
-        assert_eq!(format_remote_fix_command(&ssh), "ssh -p 2222 alice@example.com hc update");
+        let expected_rsa = crate::remote::quote_remote_arg(&crate::remote::expand_tilde("~/.ssh/id_rsa"));
+        assert_eq!(
+            format_remote_fix_command_for_shell(&ssh, false),
+            format!("ssh -i {expected_rsa} -o IdentitiesOnly=yes -p 2222 alice@example.com 'hc update'")
+        );
+
+        let ssh_keyless = RemoteEntry::Ssh {
+            name: "prod".into(),
+            host: "example.com".into(),
+            port: 22,
+            user: "alice".into(),
+            key: None,
+        };
+        assert_eq!(
+            format_remote_fix_command_for_shell(&ssh_keyless, false),
+            "ssh alice@example.com 'hc update'"
+        );
 
         let docker_no_user = RemoteEntry::Docker {
             name: "dev".into(),
             container: "dev-box".into(),
             user: None,
         };
-        assert_eq!(format_remote_fix_command(&docker_no_user), "docker exec -i dev-box hc update");
+        assert_eq!(
+            format_remote_fix_command_for_shell(&docker_no_user, false),
+            "docker exec -i dev-box hc update"
+        );
 
         let docker_with_user = RemoteEntry::Docker {
             name: "dev".into(),
             container: "dev-box".into(),
             user: Some("1000:1000".into()),
         };
-        assert_eq!(format_remote_fix_command(&docker_with_user), "docker exec -i -u 1000:1000 dev-box hc update");
+        assert_eq!(
+            format_remote_fix_command_for_shell(&docker_with_user, false),
+            "docker exec -i -u 1000:1000 dev-box hc update"
+        );
+
+        let ssh_docker = RemoteEntry::SshDocker {
+            name: "prod/dev".into(),
+            host: "example.com".into(),
+            port: 2222,
+            user: "alice".into(),
+            key: Some("~/.ssh/id_rsa".into()),
+            container: "dev-box".into(),
+            container_user: Some("1000:1000".into()),
+        };
+        assert_eq!(
+            format_remote_fix_command_for_shell(&ssh_docker, false),
+            format!(
+                "ssh -i {expected_rsa} -o IdentitiesOnly=yes -p 2222 alice@example.com 'docker exec -i -u 1000:1000 dev-box hc update'"
+            )
+        );
     }
 
     #[test]
-    fn remote_form_prefills_active_and_malformed_docker_entries() {
+    fn remote_fix_command_quotes_hostile_key_paths_safely_for_posix_sh_and_powershell() {
+        let hostile_paths = [
+            "/tmp/my keys/id_ed25519",
+            "/tmp/it's \"quoted\"/$var/$(id)/%TEMP%;echo &whoami",
+            "/tmp/back`tick`/a'b",
+        ];
+        for key_path in hostile_paths {
+            let entry = RemoteEntry::SshDocker {
+                name: "prod/dev".into(),
+                host: "example.com".into(),
+                port: 2200,
+                user: "alice".into(),
+                key: Some(key_path.into()),
+                container: "dev-box".into(),
+                container_user: Some("bob".into()),
+            };
+
+            // Verify PowerShell single-quoted literal rules (no $, `, or % expansion inside '...')
+            let ps_cmd = format_remote_fix_command_for_shell(&entry, true);
+            let expected_ps_key = crate::programs::powershell_quote(key_path);
+            assert!(
+                ps_cmd.contains(&format!("-i {expected_ps_key} -o IdentitiesOnly=yes")),
+                "PowerShell command missing single-quoted key: {ps_cmd}"
+            );
+            assert!(
+                ps_cmd.ends_with("'docker exec -i -u bob dev-box hc update'"),
+                "PowerShell command missing quoted remote cmd: {ps_cmd}"
+            );
+
+            // Round-trip POSIX sh command through real /bin/sh
+            #[cfg(unix)]
+            {
+                let sh_cmd = format_remote_fix_command_for_shell(&entry, false);
+                let script = format!(
+                    "ssh() {{ for a in \"$@\"; do printf '%s\\0' \"$a\"; done; }}\n{sh_cmd}"
+                );
+                let out = std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                let mut argv: Vec<String> = out
+                    .stdout
+                    .split(|&b| b == 0)
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                assert_eq!(argv.pop(), Some(String::new()));
+                assert_eq!(
+                    argv,
+                    vec![
+                        "-i",
+                        key_path,
+                        "-o",
+                        "IdentitiesOnly=yes",
+                        "-p",
+                        "2200",
+                        "alice@example.com",
+                        "docker exec -i -u bob dev-box hc update",
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_form_prefills_active_and_malformed_docker_and_ssh_docker_entries() {
         let choices = ConnectionChoices {
             remotes: vec![RemoteEntry::Docker {
                 name: "dev".into(),
@@ -105,12 +208,43 @@ mod tests {
         assert_eq!(form.docker_user, "alice");
         assert_eq!(editing.as_deref(), Some("dev"));
 
-        let err_choices = ConnectionChoices {
-            remote_errors: vec![RemoteEntryError {
-                raw_name: Some("broken-doc".into()),
-                raw_value: serde_json::json!({"kind": "docker", "name": "broken-doc", "container": "-bad", "user": "1000"}),
-                detail: "invalid container".into(),
+        let sd_choices = ConnectionChoices {
+            remotes: vec![RemoteEntry::SshDocker {
+                name: "prod/dev".into(),
+                host: "10.0.0.5".into(),
+                port: 2222,
+                user: "alice".into(),
+                key: None,
+                container: "dev-box".into(),
+                container_user: Some("1000:1000".into()),
             }],
+            active_remote: Some("prod/dev".into()),
+            ..Default::default()
+        };
+        let (sd_form, sd_editing) = remote_form_from_choices(&sd_choices, &Need::Connect("failed".into()));
+        assert_eq!(sd_form.kind, RemoteFormKind::SshDocker);
+        assert_eq!(sd_form.name, "prod/dev");
+        assert_eq!(sd_form.host, "10.0.0.5");
+        assert_eq!(sd_form.port, "2222");
+        assert_eq!(sd_form.user, "alice");
+        assert_eq!(sd_form.key, "");
+        assert_eq!(sd_form.container, "dev-box");
+        assert_eq!(sd_form.docker_user, "1000:1000");
+        assert_eq!(sd_editing.as_deref(), Some("prod/dev"));
+
+        let err_choices = ConnectionChoices {
+            remote_errors: vec![
+                RemoteEntryError {
+                    raw_name: Some("broken-doc".into()),
+                    raw_value: serde_json::json!({"kind": "docker", "name": "broken-doc", "container": "-bad", "user": "1000"}),
+                    detail: "invalid container".into(),
+                },
+                RemoteEntryError {
+                    raw_name: Some("broken-sd".into()),
+                    raw_value: serde_json::json!({"kind": "ssh_docker", "name": "broken-sd", "host": "10.0.0.9", "port": 2200, "user": "bob", "key": "~/.ssh/id", "container": "-bad", "container_user": "1000"}),
+                    detail: "invalid container".into(),
+                },
+            ],
             active_remote: Some("broken-doc".into()),
             ..Default::default()
         };
@@ -120,6 +254,21 @@ mod tests {
         assert_eq!(err_form.container, "-bad");
         assert_eq!(err_form.docker_user, "1000");
         assert_eq!(err_editing.as_deref(), Some("broken-doc"));
+
+        let err_sd_choices = ConnectionChoices {
+            active_remote: Some("broken-sd".into()),
+            ..err_choices
+        };
+        let (err_sd_form, err_sd_editing) = remote_form_from_choices(&err_sd_choices, &Need::Connect("Active remote 'broken-sd' is invalid".into()));
+        assert_eq!(err_sd_form.kind, RemoteFormKind::SshDocker);
+        assert_eq!(err_sd_form.name, "broken-sd");
+        assert_eq!(err_sd_form.host, "10.0.0.9");
+        assert_eq!(err_sd_form.port, "2200");
+        assert_eq!(err_sd_form.user, "bob");
+        assert_eq!(err_sd_form.key, "~/.ssh/id");
+        assert_eq!(err_sd_form.container, "-bad");
+        assert_eq!(err_sd_form.docker_user, "1000");
+        assert_eq!(err_sd_editing.as_deref(), Some("broken-sd"));
     }
 }
 
@@ -134,6 +283,7 @@ enum RemoteFormKind {
     #[default]
     Ssh,
     Docker,
+    SshDocker,
 }
 
 #[derive(Clone, Default)]
@@ -402,14 +552,17 @@ impl Setup {
                 RemoteFormKind::Ssh => {
                     if form.host != form.host.trim() { return Err("host must not have leading or trailing whitespace".into()); }
                     if form.user != form.user.trim() { return Err("user must not have leading or trailing whitespace".into()); }
-                    if form.key != form.key.trim() { return Err("key must not have leading or trailing whitespace".into()); }
+                    if !form.key.is_empty() && form.key.trim().is_empty() { return Err("key must not be whitespace-only".into()); }
                     let port: u16 = if form.port.trim().is_empty() { 22 } else { form.port.trim().parse().map_err(|_| "port must be 1-65535".to_owned())? };
+                    let host = form.host.trim().to_owned();
+                    let name = if form.name.trim().is_empty() { host.clone() } else { form.name.trim().to_owned() };
+                    let key = if form.key.is_empty() { None } else { Some(form.key.clone()) };
                     settings::RemoteEntry::Ssh {
-                        name: form.name.trim().to_owned(),
-                        host: form.host.trim().to_owned(),
+                        name,
+                        host,
                         port,
                         user: form.user.trim().to_owned(),
-                        key: form.key.trim().to_owned(),
+                        key,
                     }
                 }
                 RemoteFormKind::Docker => {
@@ -421,6 +574,30 @@ impl Setup {
                     let name = if form.name.trim().is_empty() { container.clone() } else { form.name.trim().to_owned() };
                     let user = if form.docker_user.is_empty() { None } else { Some(form.docker_user.clone()) };
                     settings::RemoteEntry::Docker { name, container, user }
+                }
+                RemoteFormKind::SshDocker => {
+                    if form.host != form.host.trim() { return Err("host must not have leading or trailing whitespace".into()); }
+                    if form.user != form.user.trim() { return Err("user must not have leading or trailing whitespace".into()); }
+                    if !form.key.is_empty() && form.key.trim().is_empty() { return Err("key must not be whitespace-only".into()); }
+                    if form.container != form.container.trim() { return Err("container must not have leading or trailing whitespace".into()); }
+                    if !form.docker_user.is_empty() && form.docker_user != form.docker_user.trim() {
+                        return Err("container_user must not have leading or trailing whitespace".into());
+                    }
+                    let port: u16 = if form.port.trim().is_empty() { 22 } else { form.port.trim().parse().map_err(|_| "port must be 1-65535".to_owned())? };
+                    let host = form.host.trim().to_owned();
+                    let container = form.container.trim().to_owned();
+                    let name = if form.name.trim().is_empty() { format!("{host}/{container}") } else { form.name.trim().to_owned() };
+                    let key = if form.key.is_empty() { None } else { Some(form.key.clone()) };
+                    let container_user = if form.docker_user.is_empty() { None } else { Some(form.docker_user.clone()) };
+                    settings::RemoteEntry::SshDocker {
+                        name,
+                        host,
+                        port,
+                        user: form.user.trim().to_owned(),
+                        key,
+                        container,
+                        container_user,
+                    }
                 }
             };
             settings::validate_remote_entry(&entry).map(|_| entry)
@@ -481,11 +658,11 @@ impl Setup {
                 .child(if value.is_empty() { placeholder.to_owned() } else { value.to_owned() }).text_color(if value.is_empty() { c("dim") } else { c("foreground") }))
     }
 
-    fn remote_fix_command(&self) -> Option<(String, bool)> {
+    fn remote_fix_command(&self) -> Option<(String, &'static str)> {
         let choices = settings::load_connection_choices().ok()?;
         let name = choices.active_remote.as_deref()?;
         let entry = choices.remotes.iter().find(|r| r.name() == name)?;
-        Some((format_remote_fix_command(entry), entry.is_docker()))
+        Some((format_remote_fix_command(entry), entry.kind()))
     }
 
     /// Title, what's going on, and the line under the buttons.
@@ -495,20 +672,20 @@ impl Setup {
         // Remote Fix takes precedence over WSL, but not for Newer (requires Herdr update, not core)
         if let Need::Fix(mismatch) = &self.need {
             if !matches!(mismatch, Mismatch::Newer { .. }) {
-                if let Some((cmd, is_docker)) = self.remote_fix_command() {
-                    return if is_docker {
-                        (
-                            "Remote herdr-core needs update".into(),
-                            "The container core is too old or incompatible. Update it inside the container.".into(),
-                            format!("Run on the host: {cmd}"),
-                        )
+                if let Some((cmd, kind)) = self.remote_fix_command() {
+                    let foot = if cfg!(windows) {
+                        format!("Run in PowerShell: {cmd}")
+                    } else if kind == "docker" || kind == "ssh_docker" {
+                        format!("Run on the host: {cmd}")
                     } else {
-                        (
-                            "Remote herdr-core needs update".into(),
-                            "The remote core is too old or incompatible. Update it on the remote host.".into(),
-                            format!("Run on the remote: {cmd} (copy includes -p/-i when needed)"),
-                        )
+                        format!("Run on the remote: {cmd}")
                     };
+                    let desc = match kind {
+                        "docker" => "The container core is too old or incompatible. Update it inside the container.",
+                        "ssh_docker" => "The remote container core is too old or incompatible. Update it inside the container over SSH.",
+                        _ => "The remote core is too old or incompatible. Update it on the remote host.",
+                    };
+                    return ("Remote herdr-core needs update".into(), desc.into(), foot);
                 }
             }
         }
@@ -549,17 +726,27 @@ impl Setup {
 }
 
 fn remote_form_from_raw(obj: &serde_json::Map<String, serde_json::Value>) -> RemoteForm {
-    if obj.get("kind").and_then(|v| v.as_str()) == Some("docker") {
-        RemoteForm {
+    match obj.get("kind").and_then(|v| v.as_str()) {
+        Some("docker") => RemoteForm {
             kind: RemoteFormKind::Docker,
             name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             port: "22".into(),
             container: obj.get("container").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             docker_user: obj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             ..Default::default()
-        }
-    } else {
-        RemoteForm {
+        },
+        Some("ssh_docker") => RemoteForm {
+            kind: RemoteFormKind::SshDocker,
+            name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            host: obj.get("host").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            port: obj.get("port").and_then(|v| v.as_u64()).map(|n| n.to_string()).unwrap_or_else(|| "22".to_owned()),
+            user: obj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            key: obj.get("key").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            container: obj.get("container").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            docker_user: obj.get("container_user").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            ..Default::default()
+        },
+        _ => RemoteForm {
             kind: RemoteFormKind::Ssh,
             name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             host: obj.get("host").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
@@ -567,7 +754,7 @@ fn remote_form_from_raw(obj: &serde_json::Map<String, serde_json::Value>) -> Rem
             user: obj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             key: obj.get("key").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             ..Default::default()
-        }
+        },
     }
 }
 
@@ -581,7 +768,7 @@ fn remote_form_from_choices(choices: &settings::ConnectionChoices, need: &Need) 
                     host: host.clone(),
                     port: port.to_string(),
                     user: user.clone(),
-                    key: key.clone(),
+                    key: key.clone().unwrap_or_default(),
                     ..Default::default()
                 },
                 settings::RemoteEntry::Docker { name, container, user } => RemoteForm {
@@ -590,6 +777,17 @@ fn remote_form_from_choices(choices: &settings::ConnectionChoices, need: &Need) 
                     port: "22".into(),
                     container: container.clone(),
                     docker_user: user.clone().unwrap_or_default(),
+                    ..Default::default()
+                },
+                settings::RemoteEntry::SshDocker { name, host, port, user, key, container, container_user } => RemoteForm {
+                    kind: RemoteFormKind::SshDocker,
+                    name: name.clone(),
+                    host: host.clone(),
+                    port: port.to_string(),
+                    user: user.clone(),
+                    key: key.clone().unwrap_or_default(),
+                    container: container.clone(),
+                    docker_user: container_user.clone().unwrap_or_default(),
                     ..Default::default()
                 },
             };
@@ -615,30 +813,71 @@ fn remote_form_from_choices(choices: &settings::ConnectionChoices, need: &Need) 
     (RemoteForm { port: "22".into(), ..Default::default() }, None)
 }
 
-fn format_remote_fix_command(entry: &settings::RemoteEntry) -> String {
+fn quote_local_shell_arg(arg: &str, powershell: bool) -> String {
+    let safe = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'));
+    if safe {
+        return arg.to_owned();
+    }
+    if powershell {
+        crate::programs::powershell_quote(arg)
+    } else {
+        crate::remote::quote_remote_arg(arg)
+    }
+}
+
+fn format_remote_fix_command_for_shell(entry: &settings::RemoteEntry, powershell: bool) -> String {
     match entry {
         settings::RemoteEntry::Ssh { host, port, user, key, .. } => {
             let mut cmd = String::from("ssh");
-            if key != "~/.ssh/id_rsa" && !key.is_empty() {
-                let expanded = crate::remote::expand_tilde(key);
-                let key_display = crate::remote::quote_remote_arg(&expanded);
-                cmd.push_str(&format!(" -i {key_display}"));
+            if let Some(k) = key.as_deref().filter(|s| !s.is_empty()) {
+                let expanded = crate::remote::expand_tilde(k);
+                let key_display = quote_local_shell_arg(&expanded, powershell);
+                cmd.push_str(&format!(" -i {key_display} -o IdentitiesOnly=yes"));
             }
             if *port != 22 {
                 cmd.push_str(&format!(" -p {port}"));
             }
-            cmd.push_str(&format!(" {user}@{host} hc update"));
+            let target = quote_local_shell_arg(&format!("{user}@{host}"), powershell);
+            let remote = quote_local_shell_arg("hc update", powershell);
+            cmd.push_str(&format!(" {target} {remote}"));
             cmd
         }
         settings::RemoteEntry::Docker { container, user, .. } => {
             let mut cmd = String::from("docker exec -i");
             if let Some(u) = user.as_deref().filter(|s| !s.is_empty()) {
-                cmd.push_str(&format!(" -u {}", crate::remote::quote_remote_arg(u)));
+                cmd.push_str(&format!(" -u {}", quote_local_shell_arg(u, powershell)));
             }
-            cmd.push_str(&format!(" {} hc update", crate::remote::quote_remote_arg(container)));
+            cmd.push_str(&format!(" {} hc update", quote_local_shell_arg(container, powershell)));
+            cmd
+        }
+        settings::RemoteEntry::SshDocker { host, port, user, key, container, container_user, .. } => {
+            let mut cmd = String::from("ssh");
+            if let Some(k) = key.as_deref().filter(|s| !s.is_empty()) {
+                let expanded = crate::remote::expand_tilde(k);
+                let key_display = quote_local_shell_arg(&expanded, powershell);
+                cmd.push_str(&format!(" -i {key_display} -o IdentitiesOnly=yes"));
+            }
+            if *port != 22 {
+                cmd.push_str(&format!(" -p {port}"));
+            }
+            let target = quote_local_shell_arg(&format!("{user}@{host}"), powershell);
+            let remote_line = crate::remote::ssh_docker_exec_line(
+                container,
+                container_user.as_deref(),
+                &["update".into()],
+            );
+            let quoted_remote = quote_local_shell_arg(&remote_line, powershell);
+            cmd.push_str(&format!(" {target} {quoted_remote}"));
             cmd
         }
     }
+}
+
+fn format_remote_fix_command(entry: &settings::RemoteEntry) -> String {
+    format_remote_fix_command_for_shell(entry, cfg!(windows))
 }
 
 /// Blocking setup work, shared by retry, install, update and file selection.
@@ -714,16 +953,17 @@ impl Render for Setup {
                     .when(!busy, |d| d.on_click(cx.listener(move |this, _, _, cx| this.set_remote_kind(target, cx))))
                     .child(label)
             };
-            let subtitle = if kind == RemoteFormKind::Docker {
-                "Connect to herdr-core inside a running local Docker container via docker exec -i."
-            } else {
-                "Enter SSH details for the remote herdr-core. Uses BatchMode, accept-new host key, and keepalive."
+            let subtitle = match kind {
+                RemoteFormKind::Docker => "Connect to herdr-core inside a running local Docker container via docker exec -i.",
+                RemoteFormKind::SshDocker => "Connect to herdr-core inside a Docker container on a remote SSH host via ssh + docker exec -i.",
+                RemoteFormKind::Ssh => "Enter SSH details for the remote herdr-core. Uses BatchMode, accept-new host key, and keepalive.",
             };
-            let mut body = div().w(px(520.0)).flex().flex_col().gap(px(12.0))
+            let mut body = div().w(px(520.0)).flex().flex_col().gap(px(10.0))
                 .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child("Connect to a remote core"))
                 .child(div().flex().gap(px(4.0)).p(px(3.0)).rounded(px(8.0)).bg(c("input"))
                     .child(kind_tab("setup-kind-ssh", "SSH", RemoteFormKind::Ssh))
-                    .child(kind_tab("setup-kind-docker", "Docker", RemoteFormKind::Docker)))
+                    .child(kind_tab("setup-kind-docker", "Docker", RemoteFormKind::Docker))
+                    .child(kind_tab("setup-kind-ssh-docker", "SSH + Docker", RemoteFormKind::SshDocker)))
                 .child(div().text_size(px(13.0)).text_color(c("muted")).child(subtitle));
             if kind == RemoteFormKind::Docker {
                 body = body
@@ -741,22 +981,33 @@ impl Render for Setup {
                     .child(div().flex().flex_col().gap(px(4.0))
                         .child(div().text_size(px(12.0)).text_color(c("muted")).child("Name"))
                         .child(name_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
-                    .child(div().flex().flex_col().gap(px(4.0))
-                        .child(div().text_size(px(12.0)).text_color(c("muted")).child("Host"))
-                        .child(host_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
-                    .child(div().flex().flex_col().gap(px(4.0))
-                        .child(div().text_size(px(12.0)).text_color(c("muted")).child("Port"))
-                        .child(port_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
-                    .child(div().flex().flex_col().gap(px(4.0))
-                        .child(div().text_size(px(12.0)).text_color(c("muted")).child("User"))
-                        .child(user_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
+                    .child(div().flex().gap(px(8.0))
+                        .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                            .child(div().text_size(px(12.0)).text_color(c("muted")).child("Host"))
+                            .child(host_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
+                        .child(div().w(px(90.0)).flex().flex_col().gap(px(4.0))
+                            .child(div().text_size(px(12.0)).text_color(c("muted")).child("Port"))
+                            .child(port_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
+                        .child(div().w(px(130.0)).flex().flex_col().gap(px(4.0))
+                            .child(div().text_size(px(12.0)).text_color(c("muted")).child("User"))
+                            .child(user_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element()))))
                     .child(
                         div().flex().flex_col().gap(px(4.0))
-                            .child(div().text_size(px(12.0)).text_color(c("muted")).child("Key (SSH private key path)"))
+                            .child(div().text_size(px(12.0)).text_color(c("muted")).child("Key (optional, uses ssh-agent / default keys when empty)"))
                             .child(div().flex().gap(px(8.0)).items_center()
                                 .child(div().flex_1().child(key_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
                                 .child(button("browse", "Browse…", false).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.browse_key(w, cx))))))
                     );
+                if kind == RemoteFormKind::SshDocker {
+                    body = body
+                        .child(div().flex().gap(px(8.0))
+                            .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                                .child(div().text_size(px(12.0)).text_color(c("muted")).child("Container"))
+                                .child(container_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element())))
+                            .child(div().w(px(180.0)).flex().flex_col().gap(px(4.0))
+                                .child(div().text_size(px(12.0)).text_color(c("muted")).child("Container user (optional)"))
+                                .child(docker_user_input.map(|s| gpui_base::input::Input::new(&s).into_any_element()).unwrap_or_else(|| div().child("").into_any_element()))));
+                }
             }
             return div()
                 .size_full()
@@ -777,7 +1028,16 @@ impl Render for Setup {
         let (title, body, foot) = self.words();
         let wsl = crate::wsl::active().is_some();
         let fix_cmd = self.remote_fix_command();
-        let is_docker_fix = fix_cmd.as_ref().is_some_and(|(_, is_docker)| *is_docker);
+        let fix_kind = fix_cmd.as_ref().map(|(_, kind)| *kind);
+        let copy_cmd_label = if cfg!(windows) {
+            "Copy PowerShell command"
+        } else {
+            match fix_kind {
+                Some("docker") => "Copy Docker command",
+                Some("ssh_docker") => "Copy SSH + Docker command",
+                _ => "Copy SSH command",
+            }
+        };
         let is_remote = settings::load_connection_choices().ok().map(|c| c.active_remote.is_some() || c.active_remote_error.is_some()).unwrap_or(false) || fix_cmd.is_some();
         let actions = match &self.need {
             Need::Install => div()
@@ -806,7 +1066,7 @@ impl Render for Setup {
                 .flex()
                 .gap(px(10.0))
                 .child(button("update-remote", "Update remote core", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx)))))
-                .child(button("copy-remote-cmd", if is_docker_fix { "Copy Docker command" } else { "Copy SSH command" }, false).on_click(cx.listener(|this, _, _, cx| {
+                .child(button("copy-remote-cmd", copy_cmd_label, false).on_click(cx.listener(|this, _, _, cx| {
                     if let Some((cmd, _)) = this.remote_fix_command() { cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd)); }
                 }))),
             Need::Fix(_) => div()

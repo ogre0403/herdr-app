@@ -947,37 +947,124 @@ impl AppWindow {
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
             // Cores restart (upgrades, crashes) and their programs survive: keep
             // the panes, reconnect, reattach the same terminals.
+            let wake_rx = crate::remote::register_reconnect_wake();
             loop {
+                crate::remote::set_reconnect_loop_active(false);
                 let Ok(core) = this.update(cx, |this, _| this.core.clone()) else { break };
                 core.closed().await;
+                crate::remote::set_reconnect_loop_active(true);
                 tracing::warn!("lost the core; reconnecting");
                 crate::telemetry::count("core_lost");
                 let mut failures = 0u32;
                 let notice = crate::wsl::active().map(|_| mods::new_overlay_id());
-                let fresh = loop {
+                let mut closed_window = false;
+                loop {
                     let (delay, message) = reconnect_wait(crate::wsl::active(), failures);
                     if failures == 3 && let (Some(message), Some(id)) = (message, notice.as_ref()) {
                         if this.update_in(cx, |this, window, cx| {
                             this.open_overlay(id.clone(), json!({"kind":"toast", "notification":{
                                 "title":message, "body":"Herdr will reconnect automatically. Your last layout is kept.", "level":"warning"
                             }}), window, cx);
-                        }).is_err() { return; }
+                        }).is_err() {
+                            closed_window = true;
+                            break;
+                        }
                     }
-                    cx.background_executor().timer(delay).await;
-                    if let Ok((core, target)) = cx.background_executor().spawn(async { crate::remote::connect_target() }).await {
-                        break (core, target);
+                    // Wait for backoff delay unless an explicit reconcileRetry wakes us immediately.
+                    let deadline = Instant::now() + delay;
+                    while Instant::now() < deadline {
+                        if wake_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        let step = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(50));
+                        if step.is_zero() {
+                            break;
+                        }
+                        cx.background_executor().timer(step).await;
                     }
-                    failures = failures.saturating_add(1);
-                };
-                // Publish target atomically with installing Core on UI thread
-                let (fresh, target) = fresh;
-                if this.update_in(cx, |this, window, cx| {
-                    if let Some(id) = &notice { this.close_overlay(id, window, cx); }
-                    crate::remote::with_publish_lock(|| {
-                        crate::remote::set_installed_connection(&fresh, target.clone());
-                        this.reconnected(fresh.clone(), cx);
-                    });
-                }).is_err() {
+                    // Drain any extra queued wakes before waiting on revision eligibility.
+                    while wake_rx.try_recv().is_ok() {}
+                    // Gate reconnect start off the UI thread on revision eligibility
+                    // (PendingRefresh and RefreshFailed stay locked closed).
+                    let rev = cx.background_executor().spawn(async {
+                        crate::remote::wait_for_reconnect_revision()
+                    }).await;
+                    match cx.background_executor().spawn(async { crate::remote::connect_target() }).await {
+                        Ok((fresh, target)) => {
+                            let mut published = false;
+                            loop {
+                                cx.background_executor().spawn(async {
+                                    crate::remote::wait_until_no_mutation_in_progress();
+                                }).await;
+                                let outcome = this.update_in(cx, |this, window, cx| {
+                                    crate::remote::try_publish_connection_for_revision_nonblocking(
+                                        rev,
+                                        &fresh,
+                                        target.clone(),
+                                        || {
+                                            if let Some(id) = &notice {
+                                                this.close_overlay(id, window, cx);
+                                            }
+                                            this.reconnected(fresh.clone(), cx);
+                                        },
+                                    )
+                                });
+                                match outcome {
+                                    Ok(crate::remote::PublishOutcome::Published) => {
+                                        published = true;
+                                        break;
+                                    }
+                                    Ok(crate::remote::PublishOutcome::RetryAfterMutation) => {
+                                        // UI thread was never blocked; wait off-UI-thread and retry with same `fresh`.
+                                        continue;
+                                    }
+                                    Ok(crate::remote::PublishOutcome::Superseded) => {
+                                        let stale = fresh.clone();
+                                        cx.background_executor().spawn(async move {
+                                            crate::remote::kill_and_reap_core(&stale);
+                                        }).await;
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        let stale = fresh.clone();
+                                        cx.background_executor().spawn(async move {
+                                            crate::remote::kill_and_reap_core(&stale);
+                                        }).await;
+                                        closed_window = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if closed_window || published {
+                                break;
+                            }
+                            failures = 0;
+                        }
+                        Err(need) => {
+                            let summary = match &need {
+                                crate::setup::Need::Install => "herdr-core not found".to_owned(),
+                                crate::setup::Need::Connect(msg) => msg.clone(),
+                                crate::setup::Need::Fix(crate::hc::Mismatch::TooOld { have, need }) => {
+                                    format!("remote herdr-core {have} is older than required {need}")
+                                }
+                                crate::setup::Need::Fix(crate::hc::Mismatch::Missing(methods)) => {
+                                    format!("remote herdr-core missing required methods: {}", methods.join(", "))
+                                }
+                                crate::setup::Need::Fix(crate::hc::Mismatch::Newer { generation }) => {
+                                    format!("remote herdr-core uses newer protocol generation {generation}")
+                                }
+                            };
+                            cx.background_executor().spawn(async move {
+                                crate::remote::record_reconnect_failure_for_revision(rev, summary);
+                            }).await;
+                            failures = failures.saturating_add(1);
+                        }
+                    }
+                }
+                if closed_window {
+                    crate::remote::set_reconnect_loop_active(false);
                     break;
                 }
             }
@@ -1668,10 +1755,13 @@ impl AppWindow {
     }
 
     fn remove_copy(&mut self, slot: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(copy) = self.copies.remove(slot)
-            && let (Some(runtime), Some(root)) = (&self.runtime, copy.root)
-        {
-            runtime.close(&root, std::time::Instant::now() + Duration::from_millis(250), window, cx).detach();
+        if let Some(copy) = self.copies.remove(slot) {
+            if copy.id != 0 {
+                mods::retire_copy_discovery_owners(copy.id);
+            }
+            if let (Some(runtime), Some(root)) = (&self.runtime, copy.root) {
+                runtime.close(&root, std::time::Instant::now() + Duration::from_millis(250), window, cx).detach();
+            }
         }
     }
 
@@ -2296,6 +2386,7 @@ impl AppWindow {
         };
         let mut changed = mods::publish_machines(Value::Array(machines));
         changed |= mods::publish_remote(remote);
+        changed |= mods::sync_reconcile_state_snapshot();
         changed |= mods::publish_spaces(Value::Array(spaces));
         changed |= mods::publish_agents(Value::Array(agents));
         changed |= mods::publish_panes(Value::Array(panes));
@@ -4751,6 +4842,11 @@ impl AppWindow {
             Request::WithdrawSystemNotification(tag) => cx.dismiss_system_notification(&tag).detach(),
             Request::Refresh => self.refresh_mods(cx),
             Request::Changed => self.refresh_snapshot_mods(cx),
+            Request::ReconcileStateChanged => {
+                if mods::sync_reconcile_state_snapshot() {
+                    self.refresh_snapshot_mods(cx);
+                }
+            }
             Request::Control { cmd, reply } => {
                 let mut reply = Some(reply);
                 let value = if let Some(name) = cmd.get("do").and_then(Value::as_str) {
@@ -10661,7 +10757,7 @@ import { remote, setShared } from "herdr";
 export default class Probe extends View {
   render() {
     this.renders = (this.renders ?? 0) + 1;
-    setShared("probe.remote", [this.renders, remote.current()]);
+    setShared("probe.remote", [this.renders, remote.current(), remote.reconcileState()]);
     return div();
   }
 }
@@ -10674,6 +10770,7 @@ export default class Probe extends View {
         let base = initial[0].as_u64().unwrap();
         assert!(base >= 1);
         assert_eq!(initial[1], json!(null));
+        assert_eq!(initial[2]["status"], json!("idle"));
 
         let core = crate::hc::offline();
         let ssh = RemoteEntry::Ssh {
@@ -10681,24 +10778,55 @@ export default class Probe extends View {
             host: "example.com".into(),
             port: 22,
             user: "alice".into(),
-            key: "~/.ssh/id_ed25519".into(),
+            key: Some("~/.ssh/id_ed25519".into()),
         };
         let docker = RemoteEntry::Docker {
             name: "dev-box".into(),
             container: "dev-container".into(),
             user: None,
         };
+        let ssh_docker = RemoteEntry::SshDocker {
+            name: "prod/dev-box".into(),
+            host: "example.com".into(),
+            port: 2222,
+            user: "alice".into(),
+            key: None,
+            container: "dev-container".into(),
+            container_user: Some("1000:1000".into()),
+        };
 
-        for (target, expected) in [
-            (ConnectedTarget::Remote(ssh.clone()), json!([base + 1, { "name": "prod", "kind": "ssh" }])),
-            (ConnectedTarget::Remote(ssh), json!([base + 1, { "name": "prod", "kind": "ssh" }])),
-            (ConnectedTarget::Remote(docker), json!([base + 2, { "name": "dev-box", "kind": "docker" }])),
-            (ConnectedTarget::Local, json!([base + 3, null])),
+        for (target, expected_renders, expected_remote) in [
+            (ConnectedTarget::Remote(ssh.clone()), base + 1, json!({ "name": "prod", "kind": "ssh" })),
+            (ConnectedTarget::Remote(ssh), base + 1, json!({ "name": "prod", "kind": "ssh" })),
+            (ConnectedTarget::Remote(docker), base + 2, json!({ "name": "dev-box", "kind": "docker" })),
+            (ConnectedTarget::Remote(ssh_docker), base + 3, json!({ "name": "prod/dev-box", "kind": "ssh_docker" })),
+            (ConnectedTarget::Local, base + 4, json!(null)),
         ] {
             crate::remote::set_installed_connection(&core, target);
             view.update_in(cx, |this, _, cx| this.publish_model(cx));
             cx.run_until_parked();
-            assert_eq!(crate::mods::shared("probe.remote"), Some(expected));
+            let got = crate::mods::shared("probe.remote").unwrap();
+            assert_eq!(got[0], json!(expected_renders));
+            assert_eq!(got[1], expected_remote);
         }
+
+        // Reactive reconcileState() updates re-render mounted views without polling
+        view.update_in(cx, |this, _, cx| {
+            assert!(crate::mods::publish_reconcile_state(json!({ "revision": 7, "status": "reconnecting", "error": null })));
+            this.refresh_snapshot_mods(cx);
+        });
+        cx.run_until_parked();
+        let after_reconnecting = crate::mods::shared("probe.remote").unwrap();
+        assert_eq!(after_reconnecting[0], json!(base + 5));
+        assert_eq!(after_reconnecting[2], json!({ "revision": 7, "status": "reconnecting", "error": null }));
+
+        view.update_in(cx, |this, _, cx| {
+            assert!(crate::mods::publish_reconcile_state(json!({ "revision": 7, "status": "reconnect_failed", "error": "Host unreachable" })));
+            this.refresh_snapshot_mods(cx);
+        });
+        cx.run_until_parked();
+        let after_failed = crate::mods::shared("probe.remote").unwrap();
+        assert_eq!(after_failed[0], json!(base + 6));
+        assert_eq!(after_failed[2], json!({ "revision": 7, "status": "reconnect_failed", "error": "Host unreachable" }));
     }
 }

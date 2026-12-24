@@ -893,10 +893,16 @@ impl TerminalView {
     }
 
         fn remote_upload_unsupported_notice_for(entry: Option<&crate::settings::RemoteEntry>) -> (String, String) {
-        let body = if entry.is_some_and(|e| e.is_docker()) {
-            "The file must be transferred into the container first (e.g. via docker cp), rather than dropping it here. This terminal is on a Docker remote core and cannot read local paths."
-        } else {
-            "The file must be transferred to the remote host first (e.g. via scp or rsync), rather than dropping it here. This terminal is on a remote core and cannot read local paths."
+        let body = match entry {
+            Some(e) if e.is_ssh_docker() => {
+                "The file must be transferred to the remote host first (e.g. via scp or rsync) and then copied into the container with docker cp, rather than dropping it here. This terminal is on an SSH + Docker remote core and cannot read local paths."
+            }
+            Some(e) if e.is_docker() => {
+                "The file must be transferred into the container first (e.g. via docker cp), rather than dropping it here. This terminal is on a Docker remote core and cannot read local paths."
+            }
+            _ => {
+                "The file must be transferred to the remote host first (e.g. via scp or rsync), rather than dropping it here. This terminal is on a remote core and cannot read local paths."
+            }
         };
         ("File upload not supported over remote".into(), body.into())
     }
@@ -4480,23 +4486,34 @@ mod tests {
     }
 
     #[test]
-    fn remote_upload_notice_distinguishes_docker_and_ssh() {
+    fn remote_upload_notice_distinguishes_docker_ssh_and_ssh_docker() {
         let ssh = crate::settings::RemoteEntry::Ssh {
             name: "prod".into(),
             host: "10.0.0.1".into(),
             port: 22,
             user: "alice".into(),
-            key: "~/.ssh/id".into(),
+            key: Some("~/.ssh/id".into()),
         };
         let docker = crate::settings::RemoteEntry::Docker {
             name: "dev".into(),
             container: "dev-box".into(),
             user: None,
         };
+        let ssh_docker = crate::settings::RemoteEntry::SshDocker {
+            name: "prod/dev".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            user: "alice".into(),
+            key: None,
+            container: "dev-box".into(),
+            container_user: None,
+        };
         let (_, ssh_body) = super::TerminalView::remote_upload_unsupported_notice_for(Some(&ssh));
         assert!(ssh_body.contains("scp") && ssh_body.contains("rsync"));
         let (_, docker_body) = super::TerminalView::remote_upload_unsupported_notice_for(Some(&docker));
         assert!(docker_body.contains("docker cp"));
+        let (_, ssh_docker_body) = super::TerminalView::remote_upload_unsupported_notice_for(Some(&ssh_docker));
+        assert!(ssh_docker_body.contains("remote host") && ssh_docker_body.contains("docker cp"));
     }
 
     #[gpui::test]

@@ -7,7 +7,7 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace(/^import .*;\n/gm, "").replace("export default class Spaces", "class Spaces").replace(/^export /gm, "");
 
 type Space = { id: string; name: string; folder: string; machine?: string | null; active?: boolean };
-type RemoteTarget = { name: string; kind: "ssh" | "docker" } | null;
+type RemoteTarget = { name: string; kind: "ssh" | "docker" | "ssh_docker" } | null;
 function harness(replies: unknown[] = [], storage = new Map<string, string>(), snapshot: Space[] = [], execGit?: (...args: any[]) => Promise<unknown>, watch?: (repo: string) => Promise<string[]>) {
   const calls: string[][] = [];
   const tasks: Promise<unknown>[] = [];
@@ -634,4 +634,15 @@ test("remote cores always render their own header and shift activeAt even withou
   expect(docker.labels).not.toContain("This computer");
   expect(docker.svgs).toContain("mods/workspace-chrome/box.svg");
   expect(docker.svgs).toContain("mods/workspace-chrome/server.svg");
+
+  // SSH + Docker remote without sub-machines: renders ssh-docker icon and shifts activeAt by 1.
+  const sshDocker = withHandle(scrollHarness(spaceList(["a", "b", "c"], "c")));
+  sshDocker.env.remote = { name: "prod/dev-box", kind: "ssh_docker" };
+  sshDocker.view.render();
+  expect(sshDocker.view.scroll.calls).toEqual([3]);
+  expect(sshDocker.labels).toContain("prod/dev-box");
+  expect(sshDocker.labels).not.toContain("This computer");
+  expect(sshDocker.svgs).toContain("mods/workspace-chrome/ssh-docker.svg");
+  expect(sshDocker.svgs).not.toContain("mods/workspace-chrome/box.svg");
+  expect(sshDocker.svgs).not.toContain("mods/workspace-chrome/network.svg");
 });

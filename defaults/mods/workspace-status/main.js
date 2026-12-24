@@ -64,7 +64,11 @@ export default class WorkspaceStatus extends View {
     const currentRemote = remoteApi?.current?.() ?? null;
     const machine = space?.machine ?? null;
     const machineLabel = machine ?? currentRemote?.name ?? "This computer";
-    const machineIcon = machine ? "server" : currentRemote ? (currentRemote.kind === "docker" ? "box" : "network") : "monitor";
+    const machineIcon = machine
+      ? "server"
+      : currentRemote
+        ? (currentRemote.kind === "ssh_docker" ? "ssh-docker" : currentRemote.kind === "docker" ? "box" : "network")
+        : "monitor";
     const list = agents();
     const needs = list.filter(a => a.status === "blocked").length;
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);

@@ -11,7 +11,9 @@ export function primaryCore(currentRemote = remoteApi?.current?.() ?? null) {
   return {
     label: currentRemote?.name ?? "This computer",
     newSpaceTarget: currentRemote?.name ?? "this computer",
-    icon: currentRemote ? (currentRemote.kind === "docker" ? "box" : "network") : "monitor",
+    icon: currentRemote
+      ? (currentRemote.kind === "ssh_docker" ? "ssh-docker" : currentRemote.kind === "docker" ? "box" : "network")
+      : "monitor",
   };
 }
 

@@ -294,7 +294,9 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         ("feedbackAttachImages", json!([])),
         ("feedbackClearImages", Value::Null),
         ("remote.current", Value::Null),
-        ("remote.load", json!({ "remotes": [], "docker_remotes": [], "entries": [], "active_remote": null, "remote_errors": [], "active_remote_error": null })),
+        ("remote.reconcileState", json!({ "revision": 0, "status": "idle", "error": null })),
+        ("remote.newDiscoveryOwner", json!("1")),
+        ("remote.load", json!({ "remotes": [], "docker_remotes": [], "ssh_docker_remotes": [], "entries": [], "active_remote": null, "remote_errors": [], "active_remote_error": null, "reconcile_state": { "revision": 0, "status": "idle", "error": null } })),
     ];
 
     let mut module = HostModule::new("herdr").declarations(declarations);
@@ -353,6 +355,7 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         "closeOverlay",
         "notify",
         "remote.reconnectNow",
+        "remote.cancelDiscovery",
     ] {
         let state = state.clone();
         let key = name.to_owned();
@@ -383,6 +386,9 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         ("remote.removeRemote", Value::Null),
         ("remote.setActiveRemote", Value::Null),
         ("remote.listDockerContainers", json!([])),
+        ("remote.listSshDockerContainers", json!([])),
+        ("remote.checkSshConfigEquivalence", json!({ "equivalent": true, "reason": null, "diffs": [] })),
+        ("remote.reconcileRetry", json!({ "outcome": "started", "state": { "revision": 1, "status": "reconnecting", "error": null } })),
     ];
     for (name, reply) in async_replies {
         let state = state.clone();

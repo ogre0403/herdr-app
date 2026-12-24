@@ -373,7 +373,9 @@ export default class Spaces extends View {
     }
     const primaryLabel = currentRemote?.name ?? "This computer";
     const primaryNewSpaceTarget = currentRemote?.name ?? "this computer";
-    const primaryIcon = currentRemote ? (currentRemote.kind === "docker" ? "box" : "network") : "monitor";
+    const primaryIcon = currentRemote
+      ? (currentRemote.kind === "ssh_docker" ? "ssh-docker" : currentRemote.kind === "docker" ? "box" : "network")
+      : "monitor";
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);

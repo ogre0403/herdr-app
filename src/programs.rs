@@ -86,41 +86,230 @@ pub fn startable() -> Vec<Value> {
 /// in (so an app opened from the Dock finds what the person's terminal finds).
 /// On another machine (`on`): its login/interactive shell, as remote agents start.
 pub fn installed(commands: &[String], on: Option<&str>) -> Result<Vec<String>, String> {
+    let (_gen, target, wsl) = crate::remote::current_installed_connection_with_generation();
+    installed_for_target(&target, wsl.as_deref(), commands, on)
+}
+
+const HC_EXEC_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const HC_EXEC_WRAPPER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HcExecError {
+    MissingSh(String),
+    Other(String),
+}
+
+impl HcExecError {
+    fn into_string(self) -> String {
+        match self {
+            Self::MissingSh(s) | Self::Other(s) => s,
+        }
+    }
+}
+
+fn hc_exec_args(
+    machine: Option<&str>,
+    command: &str,
+    args: &[String],
+    limit: std::time::Duration,
+) -> Vec<String> {
+    let mut hc_args: Vec<String> = vec!["exec".into(), "--json".into()];
+    if let Some(m) = machine {
+        hc_args.extend(["--on".into(), m.into()]);
+    }
+    hc_args.extend([
+        "--timeout".into(),
+        limit.as_secs_f64().to_string(),
+        "--".into(),
+        command.into(),
+    ]);
+    hc_args.extend(args.iter().cloned());
+    hc_args
+}
+
+fn build_hc_exec_command(
+    target: &crate::remote::ConnectedTarget,
+    wsl: Option<&str>,
+    hc_args: &[String],
+) -> Result<std::process::Command, String> {
+    match target {
+        crate::remote::ConnectedTarget::Remote(entry) => {
+            crate::remote::remote_command_for_containment(entry, hc_args)
+        }
+        crate::remote::ConnectedTarget::Local => {
+            let program = crate::core_bin::path();
+            if let Some(distro) = wsl.filter(|d| !d.is_empty()) {
+                let mut cmd = crate::wsl::command_for_distro(distro, program, None);
+                cmd.args(hc_args);
+                Ok(cmd)
+            } else {
+                let mut cmd = crate::spawn::command(program);
+                cmd.args(hc_args);
+                Ok(cmd)
+            }
+        }
+    }
+}
+
+fn parse_hc_exec_json(
+    out: &str,
+    err: &str,
+    command: &str,
+    target_label: &str,
+    limit: std::time::Duration,
+) -> Result<(i32, String, String), HcExecError> {
+    use base64::Engine;
+    let v: Value = serde_json::from_str(out.trim())
+        .or_else(|_| serde_json::from_str(err.trim()))
+        .map_err(|_| HcExecError::Other(format!("hc exec: {}", err.trim())))?;
+    if let Some(e) = v.get("error") {
+        let msg = e
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("hc exec failed")
+            .to_owned();
+        if msg.contains("cannot start sh: program not found") {
+            return Err(HcExecError::MissingSh(msg));
+        }
+        return Err(HcExecError::Other(msg));
+    }
+    if v.get("timed_out").and_then(Value::as_bool) == Some(true) {
+        return Err(HcExecError::Other(format!(
+            "{command} took longer than {} s on {target_label} and was stopped",
+            limit.as_secs_f64()
+        )));
+    }
+    let decode = |k: &str| -> Result<String, HcExecError> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(v.get(k).and_then(Value::as_str).unwrap_or_default())
+            .map_err(|e| HcExecError::Other(e.to_string()))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let code = v.get("code").and_then(Value::as_i64).map_or(-1, |c| c as i32);
+    Ok((code, decode("stdout")?, decode("stderr")?))
+}
+
+fn run_hc_exec_json_for_target(
+    target: &crate::remote::ConnectedTarget,
+    wsl: Option<&str>,
+    machine: Option<&str>,
+    command: &str,
+    args: &[String],
+    limit: std::time::Duration,
+) -> Result<(i32, String, String), HcExecError> {
+    let hc_args = hc_exec_args(machine, command, args, limit);
+    let cmd = build_hc_exec_command(target, wsl, &hc_args).map_err(HcExecError::Other)?;
+    let target_label = machine.unwrap_or_else(|| match target {
+        crate::remote::ConnectedTarget::Remote(entry) => entry.name(),
+        crate::remote::ConnectedTarget::Local => "local",
+    });
+    let wrapper_limit = limit + HC_EXEC_WRAPPER_GRACE;
+    let label = format!("hc exec on {target_label}");
+    let out = crate::remote::run_contained_command_with_timeout(cmd, wrapper_limit, &label, 8 << 20)
+        .map_err(|e| {
+            if e == "not_found" {
+                HcExecError::Other(format!("cannot run {label}: program not found"))
+            } else {
+                HcExecError::Other(e)
+            }
+        })?;
+    parse_hc_exec_json(&out.stdout, &out.stderr, command, target_label, limit)
+}
+
+fn installed_local_desktop(commands: &[String], wsl: Option<&str>) -> Result<Vec<String>, String> {
+    if cfg!(windows) && wsl.is_none() {
+        // The core refreshes user/system PATH; the app may have inherited only the system PATH.
+        let mut args = vec!["exec".into(), "--".into(), crate::window::shell()];
+        args.extend(installed_powershell(commands));
+        return installed_result(
+            commands,
+            crate::mods::run_blocking(
+                &crate::core_bin::path().to_string_lossy(),
+                &args,
+                None,
+                HC_EXEC_CHECK_LIMIT,
+            ),
+        );
+    }
+    installed_here(&crate::window::shell(), commands)
+}
+
+/// Runs installed-program detection explicitly bound to the atomically captured
+/// `(target, wsl)` pair without ever re-reading the global installed target.
+pub fn installed_for_target(
+    target: &crate::remote::ConnectedTarget,
+    wsl: Option<&str>,
+    commands: &[String],
+    machine: Option<&str>,
+) -> Result<Vec<String>, String> {
+    installed_for_target_with(
+        target,
+        wsl,
+        commands,
+        machine,
+        cfg!(windows),
+        run_hc_exec_json_for_target,
+        installed_local_desktop,
+    )
+}
+
+fn installed_for_target_with<R, L>(
+    target: &crate::remote::ConnectedTarget,
+    wsl: Option<&str>,
+    commands: &[String],
+    machine: Option<&str>,
+    desktop_is_windows: bool,
+    mut run_exec: R,
+    local_fallback: L,
+) -> Result<Vec<String>, String>
+where
+    R: FnMut(
+        &crate::remote::ConnectedTarget,
+        Option<&str>,
+        Option<&str>,
+        &str,
+        &[String],
+        std::time::Duration,
+    ) -> Result<(i32, String, String), HcExecError>,
+    L: FnOnce(&[String], Option<&str>) -> Result<Vec<String>, String>,
+{
     if commands.is_empty() {
         return Ok(Vec::new());
     }
-    // Each found one as a marked line: an interactive shell may print its own
-    // things (a prompt's escapes, a greeting) around the answer.
-    let result = match on {
+    match machine {
         Some(m) => {
             let argv = crate::remote_shell::check(commands);
-            let result = match crate::mods::run_remote(m, &argv[0], &argv[1..], None) {
-                Err(e) if e.contains("cannot start sh: program not found") => {
-                    crate::mods::run_remote(m, "powershell.exe", &installed_powershell(commands), None)
+            let result = match run_exec(target, wsl, Some(m), &argv[0], &argv[1..], HC_EXEC_CHECK_LIMIT) {
+                Err(HcExecError::MissingSh(_)) => {
+                    run_exec(target, wsl, Some(m), "powershell.exe", &installed_powershell(commands), HC_EXEC_CHECK_LIMIT)
                 }
-                r => r,
+                other => other,
             };
-            result.map(|(code, out, err)| (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
+            installed_result(commands, result.map_err(HcExecError::into_string))
         }
-        None if cfg!(windows) && crate::wsl::active().is_none() => {
-            // The core refreshes user/system PATH; the app may have inherited only the system PATH.
-            let mut args = vec!["exec".into(), "--".into(), crate::window::shell()];
-            args.extend(installed_powershell(commands));
-            crate::mods::run_blocking(&crate::core_bin::path().to_string_lossy(), &args, None, std::time::Duration::from_secs(30))
-        }
-        None => {
-            // Remote POSIX hosts only: use remote shell/env, with fallback for Windows remote
-            if let Ok(choices) = crate::settings::load_connection_choices() {
-                if choices.active_remote.is_some() {
-                    // Remote active: try POSIX shell on remote; Windows remote unsupported falls back with warning
-                    tracing::warn!("program shell detection on remote: using POSIX sh, Windows remote unsupported");
-                    return installed_here("sh", commands);
+        None => match target {
+            // Checked BEFORE the Windows local branch so Windows desktops connected
+            // to a remote core run detection inside the remote host/container.
+            crate::remote::ConnectedTarget::Remote(entry) => {
+                let argv = crate::remote_shell::check(commands);
+                match run_exec(target, wsl, None, &argv[0], &argv[1..], HC_EXEC_CHECK_LIMIT) {
+                    Ok(out) => installed_result(commands, Ok(out)),
+                    Err(HcExecError::MissingSh(msg)) => {
+                        tracing::warn!(
+                            "remote core '{}' lacks POSIX sh ({msg}); falling back to local desktop detection",
+                            entry.name()
+                        );
+                        local_fallback(commands, wsl)
+                    }
+                    Err(HcExecError::Other(msg)) => Err(msg),
                 }
             }
-            return installed_here(&crate::window::shell(), commands);
+            crate::remote::ConnectedTarget::Local => {
+                let _ = desktop_is_windows;
+                local_fallback(commands, wsl)
+            }
         },
-    };
-    installed_result(commands, result)
+    }
 }
 
 fn installed_here(shell: &str, commands: &[String]) -> Result<Vec<String>, String> {
@@ -523,5 +712,223 @@ mod tests {
             let file = icon.strip_prefix("icons/").unwrap();
             assert!(DEFAULT_ICONS.iter().any(|(n, _)| *n == file), "{k}: {icon} not shipped");
         }
+    }
+
+    #[test]
+    fn installed_for_target_routes_primary_remote_and_sub_machine_explicitly_without_global_reread() {
+        use crate::remote::ConnectedTarget;
+        use crate::settings::RemoteEntry;
+
+        let remote_a = RemoteEntry::SshDocker {
+            name: "prod/dev".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            user: "alice".into(),
+            key: None,
+            container: "dev-box".into(),
+            container_user: None,
+        };
+        let remote_b = RemoteEntry::Docker {
+            name: "other".into(),
+            container: "other-box".into(),
+            user: None,
+        };
+        let target_a = ConnectedTarget::Remote(remote_a.clone());
+
+        // Switch global target to remote_b right before calling installed_for_target with captured target_a
+        let core = crate::hc::offline();
+        crate::remote::set_installed_connection(&core, ConnectedTarget::Remote(remote_b));
+
+        let commands = vec!["remote_only_tool".into(), "desktop_only_tool".into()];
+
+        // 1. Primary remote check (even on Windows desktop) executes on captured target_a, isolated from desktop PATH
+        let mut seen = Vec::new();
+        let found = installed_for_target_with(
+            &target_a,
+            None,
+            &commands,
+            None,
+            true, // simulate Windows desktop
+            |t, wsl, m, cmd, _args, limit| {
+                seen.push((t.clone(), wsl.map(str::to_owned), m.map(str::to_owned), cmd.to_owned(), limit));
+                Ok((0, "herdr-has:remote_only_tool\nherdr-check-complete\n".into(), String::new()))
+            },
+            |_, _| panic!("local fallback must not run on successful remote check"),
+        )
+        .unwrap();
+        assert_eq!(found, vec!["remote_only_tool"]);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, target_a);
+        assert_eq!(seen[0].2, None);
+        assert_eq!(seen[0].3, "sh");
+        assert_eq!(seen[0].4, HC_EXEC_CHECK_LIMIT);
+
+        // 2. Sub-machine check on captured target_a never executes on newly switched global remote_b,
+        //    and preserves Windows sub-machine powershell.exe fallback over captured target_a!
+        let mut sub_calls = Vec::new();
+        let sub_found = installed_for_target_with(
+            &target_a,
+            None,
+            &commands,
+            Some("win-box"),
+            false,
+            |t, wsl, m, cmd, _args, _| {
+                sub_calls.push((t.clone(), wsl.map(str::to_owned), m.map(str::to_owned), cmd.to_owned()));
+                if cmd == "sh" {
+                    Err(HcExecError::MissingSh("cannot start sh: program not found".into()))
+                } else {
+                    Ok((0, "herdr-has:remote_only_tool\nherdr-check-complete\n".into(), String::new()))
+                }
+            },
+            |_, _| panic!("sub-machine must never fall back to local desktop"),
+        )
+        .unwrap();
+        assert_eq!(sub_found, vec!["remote_only_tool"]);
+        assert_eq!(sub_calls.len(), 2);
+        assert_eq!(sub_calls[0], (target_a.clone(), None, Some("win-box".into()), "sh".into()));
+        assert_eq!(sub_calls[1], (target_a.clone(), None, Some("win-box".into()), "powershell.exe".into()));
+
+        // 3. Local primary core with captured WSL distro + Windows sub-machine preserves captured wsl + powershell fallback
+        let mut wsl_calls = Vec::new();
+        let wsl_found = installed_for_target_with(
+            &ConnectedTarget::Local,
+            Some("Ubuntu"),
+            &commands,
+            Some("win-worker"),
+            true,
+            |t, wsl, m, cmd, _args, _| {
+                wsl_calls.push((t.clone(), wsl.map(str::to_owned), m.map(str::to_owned), cmd.to_owned()));
+                if cmd == "sh" {
+                    Err(HcExecError::MissingSh("cannot start sh: program not found".into()))
+                } else {
+                    Ok((0, "herdr-has:desktop_only_tool\nherdr-check-complete\n".into(), String::new()))
+                }
+            },
+            |_, _| panic!("sub-machine must not use local fallback"),
+        )
+        .unwrap();
+        assert_eq!(wsl_found, vec!["desktop_only_tool"]);
+        assert_eq!(wsl_calls[0], (ConnectedTarget::Local, Some("Ubuntu".into()), Some("win-worker".into()), "sh".into()));
+        assert_eq!(wsl_calls[1], (ConnectedTarget::Local, Some("Ubuntu".into()), Some("win-worker".into()), "powershell.exe".into()));
+
+        // Verify build_hc_exec_command routes Local+WSL via wsl.exe -d Ubuntu without reading global target
+        let wsl_cmd = build_hc_exec_command(&ConnectedTarget::Local, Some("Ubuntu"), &["exec".into(), "--json".into()]).unwrap();
+        assert_eq!(wsl_cmd.get_program(), "wsl.exe");
+        let wsl_argv: Vec<String> = wsl_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(wsl_argv.windows(2).any(|w| w == ["-d", "Ubuntu"]), "argv: {wsl_argv:?}");
+
+        // Verify build_hc_exec_command routes Remote via remote_command (ssh + docker exec)
+        let rem_cmd = build_hc_exec_command(&target_a, None, &["exec".into(), "--json".into()]).unwrap();
+        assert_eq!(rem_cmd.get_program(), "ssh");
+        let rem_argv: Vec<String> = rem_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(rem_argv.last().unwrap().contains("docker exec -i dev-box hc exec --json"));
+
+        // 4. Primary remote falls back to local ONLY on structured MissingSh, NEVER on transport/timeout/malformed errors
+        let mut fallback_ran = false;
+        let fallback_res = installed_for_target_with(
+            &target_a,
+            None,
+            &commands,
+            None,
+            false,
+            |_, _, _, _, _, _| Err(HcExecError::MissingSh("cannot start sh: program not found".into())),
+            |_, _| {
+                fallback_ran = true;
+                Ok(vec!["desktop_only_tool".into()])
+            },
+        )
+        .unwrap();
+        assert!(fallback_ran);
+        assert_eq!(fallback_res, vec!["desktop_only_tool"]);
+
+        let err = installed_for_target_with(
+            &target_a,
+            None,
+            &commands,
+            None,
+            false,
+            |_, _, _, _, _, _| Err(HcExecError::Other("ssh transport failed".into())),
+            |_, _| panic!("transport error must never fall back to local desktop"),
+        )
+        .unwrap_err();
+        assert!(err.contains("ssh transport failed"));
+
+        // Restore local target
+        crate::remote::set_installed_connection(&core, ConnectedTarget::Local);
+    }
+
+    #[test]
+    fn parse_hc_exec_json_distinguishes_missing_sh_timeout_and_malformed() {
+        use base64::Engine;
+        let limit = std::time::Duration::from_secs(30);
+
+        // Core-enforced timeout
+        let timed = parse_hc_exec_json(r#"{"timed_out":true}"#, "", "sh", "prod", limit).unwrap_err();
+        assert!(matches!(timed, HcExecError::Other(ref m) if m.contains("took longer than 30 s")));
+
+        // Structured missing sh
+        let miss = parse_hc_exec_json(
+            "",
+            r#"{"error":{"message":"cannot start sh: program not found"}}"#,
+            "sh",
+            "prod",
+            limit,
+        )
+        .unwrap_err();
+        assert!(matches!(miss, HcExecError::MissingSh(_)));
+
+        // Malformed output is Other (never MissingSh)
+        let bad = parse_hc_exec_json("not json", "ssh: broken pipe", "sh", "prod", limit).unwrap_err();
+        assert!(matches!(bad, HcExecError::Other(ref m) if m.contains("broken pipe")));
+
+        // Valid base64 stdout/stderr
+        let out_b64 = base64::engine::general_purpose::STANDARD.encode("herdr-has:claude\nherdr-check-complete\n");
+        let ok = parse_hc_exec_json(&format!(r#"{{"code":0,"stdout":"{out_b64}","stderr":""}}"#), "", "sh", "prod", limit).unwrap();
+        assert_eq!(ok.0, 0);
+        assert!(ok.1.contains("herdr-has:claude"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_detection_wrapper_bounds_pipe_draining_and_kills_descendants() {
+        let root = crate::test_tmp().join(format!("herdr-prog-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("child.pid");
+
+        // Wrapper exits immediately with status 0 while a descendant retains stdout open.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > '{}'; exit 0", pid_file.display()),
+        ]);
+
+        let start = std::time::Instant::now();
+        let err = crate::remote::run_contained_command_with_timeout(
+            cmd,
+            std::time::Duration::from_millis(120),
+            "hc exec on prod",
+            8 << 20,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        let desc_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while unsafe { libc::kill(desc_pid, 0) } == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(
+            unsafe { libc::kill(desc_pid, 0) },
+            0,
+            "pipe-holding descendant must be terminated when wrapper deadline expires"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -365,16 +365,17 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
 
 fn default_port() -> u16 { 22 }
 
-/// One remote herdr-core target (SSH host or local Docker container).
+/// One remote herdr-core target (SSH host, local Docker container, or SSH + Docker container).
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemoteEntry {
     Ssh {
         name: String,
         host: String,
         port: u16,
         user: String,
-        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     Docker {
         name: String,
@@ -382,12 +383,23 @@ pub enum RemoteEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    SshDocker {
+        name: String,
+        host: String,
+        port: u16,
+        user: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        container: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container_user: Option<String>,
+    },
 }
 
 impl RemoteEntry {
     pub fn name(&self) -> &str {
         match self {
-            Self::Ssh { name, .. } | Self::Docker { name, .. } => name,
+            Self::Ssh { name, .. } | Self::Docker { name, .. } | Self::SshDocker { name, .. } => name,
         }
     }
 
@@ -395,6 +407,7 @@ impl RemoteEntry {
         match self {
             Self::Ssh { .. } => "ssh",
             Self::Docker { .. } => "docker",
+            Self::SshDocker { .. } => "ssh_docker",
         }
     }
 
@@ -406,14 +419,33 @@ impl RemoteEntry {
         matches!(self, Self::Ssh { .. })
     }
 
-    fn normalized(self) -> Self {
+    pub fn is_ssh_docker(&self) -> bool {
+        matches!(self, Self::SshDocker { .. })
+    }
+
+    pub(crate) fn normalized(self) -> Self {
         match self {
+            Self::Ssh { name, host, port, user, key } => Self::Ssh {
+                name,
+                host,
+                port,
+                user,
+                key: key.filter(|k| !k.is_empty()),
+            },
             Self::Docker { name, container, user } => Self::Docker {
                 name,
                 container,
                 user: user.filter(|u| !u.is_empty()),
             },
-            other => other,
+            Self::SshDocker { name, host, port, user, key, container, container_user } => Self::SshDocker {
+                name,
+                host,
+                port,
+                user,
+                key: key.filter(|k| !k.is_empty()),
+                container,
+                container_user: container_user.filter(|u| !u.is_empty()),
+            },
         }
     }
 }
@@ -425,8 +457,16 @@ impl Default for RemoteEntry {
             host: String::new(),
             port: default_port(),
             user: String::new(),
-            key: String::new(),
+            key: None,
         }
+    }
+}
+
+fn parse_optional_string_field(val: Option<serde_json::Value>, label: &str) -> Result<Option<String>, String> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(if s.is_empty() { None } else { Some(s) }),
+        Some(_) => Err(format!("{label} must be a string")),
     }
 }
 
@@ -444,6 +484,7 @@ impl<'de> Deserialize<'de> for RemoteEntry {
             Some(v) => match v.as_str() {
                 Some("ssh") => "ssh",
                 Some("docker") => "docker",
+                Some("ssh_docker") => "ssh_docker",
                 Some(other) => return Err(serde::de::Error::custom(format!("unknown remote kind {other:?}"))),
                 None => return Err(serde::de::Error::custom("remote kind must be a string")),
             },
@@ -458,15 +499,16 @@ impl<'de> Deserialize<'de> for RemoteEntry {
                     #[serde(default = "default_port")]
                     port: u16,
                     user: String,
-                    key: String,
+                    key: Option<serde_json::Value>,
                 }
                 let raw = RawSsh::deserialize(value).map_err(serde::de::Error::custom)?;
+                let key = parse_optional_string_field(raw.key, "ssh key").map_err(serde::de::Error::custom)?;
                 Ok(RemoteEntry::Ssh {
                     name: raw.name,
                     host: raw.host,
                     port: raw.port,
                     user: raw.user,
-                    key: raw.key,
+                    key,
                 })
             }
             "docker" => {
@@ -478,17 +520,37 @@ impl<'de> Deserialize<'de> for RemoteEntry {
                     user: Option<serde_json::Value>,
                 }
                 let raw = RawDocker::deserialize(value).map_err(serde::de::Error::custom)?;
-                let user = match raw.user {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(serde_json::Value::String(s)) => {
-                        if s.is_empty() { None } else { Some(s) }
-                    }
-                    Some(_) => return Err(serde::de::Error::custom("docker user must be a string")),
-                };
+                let user = parse_optional_string_field(raw.user, "docker user").map_err(serde::de::Error::custom)?;
                 Ok(RemoteEntry::Docker {
                     name: raw.name,
                     container: raw.container,
                     user,
+                })
+            }
+            "ssh_docker" => {
+                #[derive(Deserialize, Default)]
+                #[serde(default)]
+                struct RawSshDocker {
+                    name: String,
+                    host: String,
+                    #[serde(default = "default_port")]
+                    port: u16,
+                    user: String,
+                    key: Option<serde_json::Value>,
+                    container: String,
+                    container_user: Option<serde_json::Value>,
+                }
+                let raw = RawSshDocker::deserialize(value).map_err(serde::de::Error::custom)?;
+                let key = parse_optional_string_field(raw.key, "ssh_docker key").map_err(serde::de::Error::custom)?;
+                let container_user = parse_optional_string_field(raw.container_user, "ssh_docker container_user").map_err(serde::de::Error::custom)?;
+                Ok(RemoteEntry::SshDocker {
+                    name: raw.name,
+                    host: raw.host,
+                    port: raw.port,
+                    user: raw.user,
+                    key,
+                    container: raw.container,
+                    container_user,
                 })
             }
             _ => unreachable!(),
@@ -799,6 +861,63 @@ fn is_valid_docker_user(s: &str) -> bool {
     }
 }
 
+pub(crate) fn validate_ssh_fields(host: &str, port: u16, user: &str, key: Option<&str>) -> Result<(), String> {
+    if host.trim().is_empty() {
+        return Err("host is required".into());
+    }
+    if host != host.trim() {
+        return Err("host must not have leading or trailing whitespace".into());
+    }
+    if host.starts_with('-') {
+        return Err("host must not start with '-'".into());
+    }
+    if !is_valid_host(host) {
+        return Err("host contains invalid characters".into());
+    }
+    if user.trim().is_empty() {
+        return Err("user is required".into());
+    }
+    if user != user.trim() {
+        return Err("user must not have leading or trailing whitespace".into());
+    }
+    if user.starts_with('-') {
+        return Err("user must not start with '-'".into());
+    }
+    if !is_valid_host(user) {
+        return Err("user contains invalid characters".into());
+    }
+    if let Some(key) = key && !key.is_empty() {
+        if key.trim().is_empty() {
+            return Err("key must not be whitespace-only".into());
+        }
+    }
+    if port == 0 {
+        return Err("port must be 1-65535".into());
+    }
+    Ok(())
+}
+
+fn validate_docker_fields(container: &str, user: Option<&str>, user_label: &str) -> Result<(), String> {
+    if container.trim().is_empty() {
+        return Err("container is required".into());
+    }
+    if container != container.trim() {
+        return Err("container must not have leading or trailing whitespace".into());
+    }
+    if !is_valid_docker_container(container) {
+        return Err("container must start with an alphanumeric character and contain only letters, digits, '.', '_', or '-'".into());
+    }
+    if let Some(user) = user && !user.is_empty() {
+        if user != user.trim() {
+            return Err(format!("{user_label} must not have leading or trailing whitespace"));
+        }
+        if !is_valid_docker_user(user) {
+            return Err(format!("{user_label} must match <name-or-uid>[:<group-or-gid>]"));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_remote_entry(entry: &RemoteEntry) -> Result<(), String> {
     let name = entry.name();
     if name.trim().is_empty() {
@@ -809,52 +928,14 @@ pub fn validate_remote_entry(entry: &RemoteEntry) -> Result<(), String> {
     }
     match entry {
         RemoteEntry::Ssh { host, port, user, key, .. } => {
-            if host.trim().is_empty() {
-                return Err("host is required".into());
-            }
-            if host.starts_with('-') {
-                return Err("host must not start with '-'".into());
-            }
-            if !is_valid_host(host) {
-                return Err("host contains invalid characters".into());
-            }
-            if user.trim().is_empty() {
-                return Err("user is required".into());
-            }
-            if user != user.trim() {
-                return Err("user must not have leading or trailing whitespace".into());
-            }
-            if user.starts_with('-') {
-                return Err("user must not start with '-'".into());
-            }
-            if !is_valid_host(user) {
-                return Err("user contains invalid characters".into());
-            }
-            if key.trim().is_empty() {
-                return Err("key is required".into());
-            }
-            if *port == 0 {
-                return Err("port must be 1-65535".into());
-            }
+            validate_ssh_fields(host, *port, user, key.as_deref())?;
         }
         RemoteEntry::Docker { container, user, .. } => {
-            if container.trim().is_empty() {
-                return Err("container is required".into());
-            }
-            if container != container.trim() {
-                return Err("container must not have leading or trailing whitespace".into());
-            }
-            if !is_valid_docker_container(container) {
-                return Err("container must start with an alphanumeric character and contain only letters, digits, '.', '_', or '-'".into());
-            }
-            if let Some(user) = user && !user.is_empty() {
-                if user != user.trim() {
-                    return Err("user must not have leading or trailing whitespace".into());
-                }
-                if !is_valid_docker_user(user) {
-                    return Err("user must match <name-or-uid>[:<group-or-gid>]".into());
-                }
-            }
+            validate_docker_fields(container, user.as_deref(), "user")?;
+        }
+        RemoteEntry::SshDocker { host, port, user, key, container, container_user, .. } => {
+            validate_ssh_fields(host, *port, user, key.as_deref())?;
+            validate_docker_fields(container, container_user.as_deref(), "container_user")?;
         }
     }
     Ok(())
@@ -2013,7 +2094,7 @@ mod tests {
             host: "10.0.0.1".into(),
             port: 22,
             user: "alice".into(),
-            key: "~/.ssh/id_ed25519".into(),
+            key: Some("~/.ssh/id_ed25519".into()),
         });
 
         let explicit_ssh: RemoteEntry = serde_json::from_str(
@@ -2021,9 +2102,57 @@ mod tests {
         ).unwrap();
         assert!(explicit_ssh.is_ssh());
 
-        // Unknown kind / non-string kind fails closed per entry in parse_remotes without breaking valid entries
+        // Keyless SSH variants normalize omitted / null / "" to None and skip key on serialize
+        for raw_ssh in [
+            r#"{"name":"k1","host":"10.0.0.1","user":"alice"}"#,
+            r#"{"kind":"ssh","name":"k1","host":"10.0.0.1","user":"alice","key":null}"#,
+            r#"{"kind":"ssh","name":"k1","host":"10.0.0.1","user":"alice","key":""}"#,
+        ] {
+            let entry: RemoteEntry = serde_json::from_str(raw_ssh).unwrap();
+            assert_eq!(entry, RemoteEntry::Ssh {
+                name: "k1".into(),
+                host: "10.0.0.1".into(),
+                port: 22,
+                user: "alice".into(),
+                key: None,
+            });
+            assert!(validate_remote_entry(&entry).is_ok());
+            let val = serde_json::to_value(&entry).unwrap();
+            assert!(val.get("key").is_none(), "None key must be omitted on serialize: {val}");
+        }
+
+        // ssh_docker entry with full and minimal fields
+        let ssh_docker_min: RemoteEntry = serde_json::from_str(
+            r#"{"kind":"ssh_docker","name":"prod/dev","host":"10.0.0.1","user":"alice","container":"dev-box"}"#
+        ).unwrap();
+        assert!(ssh_docker_min.is_ssh_docker());
+        assert_eq!(ssh_docker_min.kind(), "ssh_docker");
+        assert_eq!(ssh_docker_min, RemoteEntry::SshDocker {
+            name: "prod/dev".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            user: "alice".into(),
+            key: None,
+            container: "dev-box".into(),
+            container_user: None,
+        });
+        assert!(validate_remote_entry(&ssh_docker_min).is_ok());
+        let sd_json = serde_json::to_value(&ssh_docker_min).unwrap();
+        assert_eq!(sd_json["kind"], "ssh_docker");
+        assert!(sd_json.get("key").is_none());
+        assert!(sd_json.get("container_user").is_none());
+
+        let ssh_docker_full: RemoteEntry = serde_json::from_str(
+            r#"{"kind":"ssh_docker","name":"prod/dev2","host":"example.com","port":2222,"user":"alice","key":"~/.ssh/id","container":"dev-box","container_user":"1000:1000"}"#
+        ).unwrap();
+        assert!(validate_remote_entry(&ssh_docker_full).is_ok());
+
+        // Unknown kind / non-string kind / non-string optional fields fail closed per entry in parse_remotes
         let raw = vec![
             serde_json::json!({"name": "legacy", "host": "10.0.0.1", "user": "alice", "key": "~/.ssh/id", "extra": 1}),
+            serde_json::json!({"name": "keyless", "host": "10.0.0.1", "user": "alice"}),
+            serde_json::json!({"kind": "ssh", "name": "ssh-ws-key", "host": "10.0.0.1", "user": "alice", "key": "   "}),
+            serde_json::json!({"kind": "ssh", "name": "ssh-num-key", "host": "10.0.0.1", "user": "alice", "key": 123}),
             serde_json::json!({"kind": "podman", "name": "bad-kind", "container": "dev"}),
             serde_json::json!({"kind": 123, "name": "num-kind", "container": "dev"}),
             serde_json::json!({"kind": null, "name": "null-kind", "host": "10.0.0.2", "user": "a", "key": "k"}),
@@ -2033,22 +2162,46 @@ mod tests {
             serde_json::json!({"kind": "docker", "name": "d4", "container": "dev-box4", "user": "1000:1000"}),
             serde_json::json!({"kind": "docker", "name": "d-ws", "container": "dev-box5", "user": "   "}),
             serde_json::json!({"kind": "docker", "name": "d-lead", "container": "dev-box6", "user": " alice"}),
+            serde_json::json!({"kind": "ssh_docker", "name": "sd1", "host": "h1", "user": "u1", "key": null, "container": "c1", "container_user": ""}),
+            serde_json::json!({"kind": "ssh_docker", "name": "sd-ws-key", "host": "h1", "user": "u1", "key": " \t ", "container": "c1"}),
+            serde_json::json!({"kind": "ssh_docker", "name": "sd-num-cu", "host": "h1", "user": "u1", "container": "c1", "container_user": 1000}),
+            serde_json::json!({"kind": "ssh_docker", "name": "sd-bad-c", "host": "h1", "user": "u1", "container": "-bad"}),
+            serde_json::json!({"kind": "ssh_docker", "name": "sd-bad-h", "host": "-h1", "user": "u1", "container": "c1"}),
+            serde_json::json!({"kind": "ssh_docker", "name": "sd1", "host": "h2", "user": "u2", "container": "c2"}),
         ];
         let (valid, errors) = parse_remotes(raw);
-        assert_eq!(valid.len(), 5);
+        assert_eq!(valid.len(), 7);
         assert_eq!(valid[0].name(), "legacy");
-        assert_eq!(valid[1], RemoteEntry::Docker { name: "d1".into(), container: "dev-box".into(), user: None });
-        assert_eq!(valid[2], RemoteEntry::Docker { name: "d2".into(), container: "dev-box2".into(), user: None });
-        assert_eq!(valid[3], RemoteEntry::Docker { name: "d3".into(), container: "dev-box3".into(), user: None });
-        assert_eq!(valid[4], RemoteEntry::Docker { name: "d4".into(), container: "dev-box4".into(), user: Some("1000:1000".into()) });
+        assert_eq!(valid[1].name(), "keyless");
+        assert_eq!(valid[2], RemoteEntry::Docker { name: "d1".into(), container: "dev-box".into(), user: None });
+        assert_eq!(valid[3], RemoteEntry::Docker { name: "d2".into(), container: "dev-box2".into(), user: None });
+        assert_eq!(valid[4], RemoteEntry::Docker { name: "d3".into(), container: "dev-box3".into(), user: None });
+        assert_eq!(valid[5], RemoteEntry::Docker { name: "d4".into(), container: "dev-box4".into(), user: Some("1000:1000".into()) });
+        assert_eq!(valid[6], RemoteEntry::SshDocker {
+            name: "sd1".into(),
+            host: "h1".into(),
+            port: 22,
+            user: "u1".into(),
+            key: None,
+            container: "c1".into(),
+            container_user: None,
+        });
 
         let err_names: Vec<_> = errors.iter().filter_map(|e| e.raw_name.as_deref()).collect();
-        assert_eq!(err_names, vec!["bad-kind", "num-kind", "null-kind", "d-ws", "d-lead"]);
-        assert!(errors[0].detail.contains("unknown remote kind"));
+        assert_eq!(
+            err_names,
+            vec!["ssh-ws-key", "ssh-num-key", "bad-kind", "num-kind", "null-kind", "d-ws", "d-lead", "sd-ws-key", "sd-num-cu", "sd-bad-c", "sd-bad-h", "sd1"]
+        );
+        assert!(errors[0].detail.contains("whitespace"));
         assert!(errors[1].detail.contains("must be a string"));
-        assert!(errors[2].detail.contains("must be a string"));
-        assert!(errors[3].detail.contains("whitespace"));
-        assert!(errors[4].detail.contains("whitespace"));
+        assert!(errors[2].detail.contains("unknown remote kind"));
+        assert!(errors[3].detail.contains("must be a string"));
+        assert!(errors[4].detail.contains("must be a string"));
+        assert!(errors[5].detail.contains("whitespace"));
+        assert!(errors[6].detail.contains("whitespace"));
+        assert!(errors[7].detail.contains("whitespace"));
+        assert!(errors[8].detail.contains("must be a string"));
+        assert!(errors[11].detail.contains("duplicate name"));
     }
 
     #[test]
@@ -2117,6 +2270,37 @@ mod tests {
         let choices2 = parse_connection_choices(&saved_text).unwrap();
         assert_eq!(choices2.active_remote.as_deref(), Some("fresh"));
         assert!(choices2.remotes.iter().any(|r| matches!(r, RemoteEntry::Docker { name, user: None, .. } if name == "fresh")));
+
+        // Keyless SSH and ssh_docker CAS persistence normalize Some("") key/container_user to omitted
+        let keyless = RemoteEntry::Ssh {
+            name: "keyless-ssh".into(),
+            host: "10.0.0.9".into(),
+            port: 22,
+            user: "alice".into(),
+            key: Some(String::new()),
+        };
+        save_remote_and_activate_at(&path, None, &keyless, true).unwrap();
+        let sd = RemoteEntry::SshDocker {
+            name: "prod/dev".into(),
+            host: "10.0.0.9".into(),
+            port: 2222,
+            user: "alice".into(),
+            key: Some(String::new()),
+            container: "dev-box".into(),
+            container_user: Some(String::new()),
+        };
+        save_remote_and_activate_at(&path, None, &sd, true).unwrap();
+        let raw_doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let arr = raw_doc["remotes"].as_array().unwrap();
+        let saved_keyless = arr.iter().find(|v| v["name"] == "keyless-ssh").unwrap();
+        assert!(saved_keyless.get("key").is_none());
+        let saved_sd = arr.iter().find(|v| v["name"] == "prod/dev").unwrap();
+        assert_eq!(saved_sd["kind"], "ssh_docker");
+        assert!(saved_sd.get("key").is_none());
+        assert!(saved_sd.get("container_user").is_none());
+        let choices3 = parse_connection_choices(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(choices3.active_remote.as_deref(), Some("prod/dev"));
+        assert!(choices3.remotes.iter().any(|r| matches!(r, RemoteEntry::SshDocker { name, key: None, container_user: None, .. } if name == "prod/dev")));
 
         std::fs::remove_dir_all(root).unwrap();
     }

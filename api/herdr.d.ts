@@ -578,15 +578,59 @@ export interface FolderWatch extends Promise<string[]> {
   cancel(): void;
 }
 
+export type RemoteReconcileStatus =
+  | "idle"
+  | "pending_refresh"
+  | "refresh_failed"
+  | "pending_reconnect"
+  | "reconnecting"
+  | "reconnect_failed"
+  | "superseded"
+  | "done";
+
+export interface RemoteReconcileState {
+  revision: number;
+  status: RemoteReconcileStatus;
+  error: string | null;
+}
+
+export interface RemoteSshSpec {
+  host: string;
+  port?: number;
+  user: string;
+  key?: string | null;
+}
+
+export type RemoteEntryInput =
+  | { kind?: "ssh"; name: string; host: string; port: number; user: string; key?: string | null }
+  | { kind: "docker"; name: string; container: string; user?: string | null }
+  | { kind: "ssh_docker"; name: string; host: string; port: number; user: string; key?: string | null; container: string; container_user?: string | null };
+
+export type LoadedSshRemoteEntry = { kind: "ssh"; name: string; host: string; port: number; user: string; key: string };
+export type LoadedDockerRemoteEntry = { kind: "docker"; name: string; container: string; user?: string };
+export type LoadedSshDockerRemoteEntry = { kind: "ssh_docker"; name: string; host: string; port: number; user: string; key?: string; container: string; container_user?: string };
+
 export namespace remote {
   /** The live connected core target (`{ name, kind }`), or null when connected locally. Live. */
-  export function current(): { name: string; kind: "ssh" | "docker" } | null;
-  /** Tests an SSH or Docker remote by running `hc --version`. Returns version on success. */
-  export function testConnection(entry: { kind?: "ssh"; name: string; host: string; port: number; user: string; key: string } | { kind: "docker"; name: string; container: string; user?: string | null }, options?: { timeoutMs?: number }): Promise<{ ok: true; version: string } | { ok: false; error: string }>;
-  export function saveRemote(entry: { kind?: "ssh"; name: string; host: string; port: number; user: string; key: string } | { kind: "docker"; name: string; container: string; user?: string | null }, originalName?: string | null, options?: { createOnly?: boolean }): Promise<{ error?: string }>;
-  export function removeRemote(name: string): Promise<null>;
-  export function setActiveRemote(name: string | null): Promise<null>;
-  export function load(): { remotes: { name: string; host: string; port: number; user: string; key: string }[]; docker_remotes: { kind: "docker"; name: string; container: string; user?: string }[]; entries: ({ kind: "ssh"; name: string; host: string; port: number; user: string; key: string } | { kind: "docker"; name: string; container: string; user?: string })[]; active_remote: string | null; remote_errors: { raw_name: string | null; detail: string }[]; active_remote_error?: { detail: string } };
+  export function current(): { name: string; kind: "ssh" | "docker" | "ssh_docker" } | null;
+  /** The host-tracked remote reconciliation state for coordinated mutations. Live. */
+  export function reconcileState(): RemoteReconcileState;
+  /** Retries a failed coordinated refresh or reconnect for `expectedRevision`. */
+  export function reconcileRetry(expectedRevision: number): Promise<{ outcome: "started" | "superseded" | "done" | "in_progress" | "failed"; state: RemoteReconcileState }>;
+  /** Tests an SSH, Docker, or SSH + Docker remote by running `hc --version`. Returns version on success. */
+  export function testConnection(entry: RemoteEntryInput, options?: { timeoutMs?: number; discovery?: { owner: string; seq: number } }): Promise<{ ok: true; version: string } | { ok: false; cancelled?: boolean; error: string }>;
+  export function saveRemote(entry: RemoteEntryInput, originalName?: string | null, options?: { createOnly?: boolean; reconcile?: boolean }): Promise<{ error?: string; revision?: number; reconcile_state?: RemoteReconcileState }>;
+  export function removeRemote(name: string, options?: { reconcile?: boolean }): Promise<null | { revision: number; reconcile_state: RemoteReconcileState }>;
+  export function setActiveRemote(name: string | null, options?: { reconcile?: boolean }): Promise<null | { revision: number; reconcile_state: RemoteReconcileState }>;
+  export function load(): { remotes: { name: string; host: string; port: number; user: string; key: string }[]; docker_remotes: LoadedDockerRemoteEntry[]; ssh_docker_remotes: LoadedSshDockerRemoteEntry[]; entries: (LoadedSshRemoteEntry | LoadedDockerRemoteEntry | LoadedSshDockerRemoteEntry)[]; active_remote: string | null; remote_errors: { raw_name: string | null; detail: string; raw_value?: unknown }[]; active_remote_error?: { detail: string; raw_value?: unknown } | null; reconcile_state: RemoteReconcileState };
+  /** Allocates a view-scoped discovery owner ID automatically retired when the view closes or drops. */
+  export function newDiscoveryOwner(): string;
+  /** Cancels queued/running discovery work for `owner` up to `upToSeq`, or retires `owner` when `upToSeq` is omitted. */
+  export function cancelDiscovery(owner: string, upToSeq?: number | null): null;
+  /** Lists running Docker containers on a remote SSH host (`docker ps`) through the bounded discovery coordinator. */
+  export function listSshDockerContainers(spec: RemoteSshSpec, options: { owner: string; seq: number; timeoutMs?: number }): Promise<{ id: string; name: string; image: string; status: string }[]>;
+  /** Verifies off the UI thread whether an `~/.ssh/config` alias matches the literal SSH runtime target via ordered full `ssh -G` output. */
+  export function checkSshConfigEquivalence(alias: string, spec: RemoteSshSpec, options: { owner: string; seq: number }): Promise<{ equivalent: boolean; cancelled?: boolean; reason: string | null; diffs: string[] }>;
   /** Lists running Docker containers from the local desktop host (`docker ps`). */
   export function listDockerContainers(): Promise<{ id: string; name: string; image: string; status: string }[]>;
   export function reconnectNow(): null;

@@ -12,9 +12,32 @@ export function formatDockerTarget(entry) {
   return `docker://${entry.user ? `${entry.user}@` : ""}${entry.container}`;
 }
 
+export function formatSshDockerTarget(entry) {
+  const port = entry.port ?? 22;
+  const cu = entry.container_user ? `${entry.container_user}@` : "";
+  return `ssh+docker://${entry.user}@${entry.host}:${port}/${cu}${entry.container}`;
+}
+
+export function formatRemoteSubtitle(entry) {
+  if (entry.kind === "docker") return formatDockerTarget(entry);
+  if (entry.kind === "ssh_docker") return formatSshDockerTarget(entry);
+  const base = `${entry.user}@${entry.host}:${entry.port ?? 22}`;
+  return entry.key ? `${base} · ${entry.key}` : base;
+}
+
+export function remoteKindIcon(kind) {
+  if (kind === "ssh_docker") return "ssh-docker";
+  if (kind === "docker") return "box";
+  return "network";
+}
+
 export function remoteEntries(data) {
   if (Array.isArray(data?.entries)) return data.entries;
-  return [...(data?.remotes ?? []), ...(data?.docker_remotes ?? [])];
+  return [
+    ...(data?.remotes ?? []),
+    ...(data?.docker_remotes ?? []),
+    ...(data?.ssh_docker_remotes ?? []),
+  ];
 }
 
 export function parseTarget(raw) {
@@ -69,25 +92,9 @@ export function parseTarget(raw) {
   return { user, host, port };
 }
 
-export function validateRemoteEntry(entry, { allowExistingBracketedHost = null } = {}) {
-  if (!entry.name || !entry.name.trim()) return "name is required";
-  if (entry.name !== entry.name.trim()) return "name must not have leading/trailing whitespace";
-  if (entry.kind === "docker") {
-    if (!entry.container || !entry.container.trim()) return "container is required";
-    if (entry.container !== entry.container.trim()) return "container must not have leading/trailing whitespace";
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(entry.container)) {
-      return "container must start with an alphanumeric character and contain only letters, digits, '.', '_', or '-'";
-    }
-    if (entry.user != null && entry.user !== "") {
-      if (typeof entry.user !== "string") return "user must be a string";
-      if (entry.user !== entry.user.trim()) return "user must not have leading/trailing whitespace";
-      if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?$/.test(entry.user)) {
-        return "user must match <name-or-uid>[:<group-or-gid>]";
-      }
-    }
-    return null;
-  }
+function validateSshPart(entry, { allowExistingBracketedHost = null } = {}) {
   if (!entry.host || !entry.host.trim()) return "host is required";
+  if (entry.host !== entry.host.trim()) return "host must not have leading/trailing whitespace";
   if (entry.host.startsWith("-")) return "host must not start with '-'";
   if (entry.host.startsWith("[")) {
     if (!(allowExistingBracketedHost && entry.host === allowExistingBracketedHost && /^\[.+\]$/.test(entry.host))) {
@@ -100,9 +107,40 @@ export function validateRemoteEntry(entry, { allowExistingBracketedHost = null }
   if (entry.user !== entry.user.trim()) return "user must not have leading/trailing whitespace";
   if (entry.user.startsWith("-")) return "user must not start with '-'";
   if (!/^[a-zA-Z0-9._-]+$/.test(entry.user)) return "user contains invalid characters";
-  if (!entry.key || !entry.key.trim()) return "key is required";
+  if (entry.key != null && entry.key !== "") {
+    if (typeof entry.key !== "string") return "key must be a string";
+    if (!entry.key.trim()) return "key must not be whitespace-only";
+  }
   if (!Number.isInteger(entry.port) || entry.port < 1 || entry.port > 65535) return "port must be 1-65535";
   return null;
+}
+
+function validateDockerPart(container, user, userLabel = "user") {
+  if (!container || !container.trim()) return "container is required";
+  if (container !== container.trim()) return "container must not have leading/trailing whitespace";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)) {
+    return "container must start with an alphanumeric character and contain only letters, digits, '.', '_', or '-'";
+  }
+  if (user != null && user !== "") {
+    if (typeof user !== "string") return `${userLabel} must be a string`;
+    if (user !== user.trim()) return `${userLabel} must not have leading/trailing whitespace`;
+    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?$/.test(user)) {
+      return `${userLabel} must match <name-or-uid>[:<group-or-gid>]`;
+    }
+  }
+  return null;
+}
+
+export function validateRemoteEntry(entry, opts = {}) {
+  if (!entry.name || !entry.name.trim()) return "name is required";
+  if (entry.name !== entry.name.trim()) return "name must not have leading/trailing whitespace";
+  if (entry.kind === "docker") {
+    return validateDockerPart(entry.container, entry.user, "user");
+  }
+  if (entry.kind === "ssh_docker") {
+    return validateSshPart(entry, opts) || validateDockerPart(entry.container, entry.container_user, "container_user");
+  }
+  return validateSshPart(entry, opts);
 }
 
 export function findDuplicateName(data, name, original = null) {
@@ -112,21 +150,38 @@ export function findDuplicateName(data, name, original = null) {
     || errors.some((e) => e.raw_name === name);
 }
 
+function emptyRemoteData() {
+  return {
+    remotes: [],
+    docker_remotes: [],
+    ssh_docker_remotes: [],
+    entries: [],
+    active_remote: null,
+    remote_errors: [],
+    active_remote_error: null,
+    reconcile_state: { revision: 0, status: "idle", error: null },
+  };
+}
+
 export const remotePage = {
   initRemote(_cx) {
     this.remoteEdit = null;
+    this.remoteEditGen = 0;
+    this.remoteTestOwner = herdr.remote?.newDiscoveryOwner?.() ?? null;
+    this.remoteTestSeq = 0;
     this.remoteTest = null;
     this.remoteBusy = false;
     this.remoteFormError = null;
     this.remoteWriteError = null;
     this.remoteLoadError = null;
     this.remoteReconnectError = null;
-    this.pendingReconnect = false;
     this.remoteFocused = null;
-    this.remoteData = { remotes: [], docker_remotes: [], entries: [], active_remote: null, remote_errors: [], active_remote_error: null };
+    this.remoteLastDoneRevision = 0;
+    this.remoteRefreshingDone = false;
+    this.remoteData = emptyRemoteData();
 
     this.remoteTargetInput = InputState.new({ placeholder: "alice@example.com:22" });
-    this.remoteKeyInput = InputState.new({ placeholder: "~/.ssh/id_ed25519" });
+    this.remoteKeyInput = InputState.new({ placeholder: "Optional (uses ssh-agent / default keys)" });
     this.remoteContainerInput = InputState.new({ placeholder: "dev-box" });
     this.remoteUserInput = InputState.new({ placeholder: "alice or 1000:1000" });
     this.remoteNameInput = InputState.new({ placeholder: "prod" });
@@ -144,6 +199,10 @@ export const remotePage = {
       input.on("change", (_event, cx) => {
         if (this.remoteEdit?.mode === "edit") {
           this.remoteEdit[key] = input.value();
+          this.remoteEditGen++;
+          this.cancelRemoteTest();
+          this.remoteTest = null;
+          this.remoteFormError = null;
           cx.notify();
         }
       });
@@ -158,18 +217,7 @@ export const remotePage = {
     bind(this.remoteNameInput, "name");
   },
 
-  syncSharedRecovery() {
-    if (herdr.shared?.("remote.pendingReconnect")) {
-      this.pendingReconnect = true;
-    }
-    const sharedErr = herdr.shared?.("remote.reconnectError");
-    if (sharedErr && !this.remoteReconnectError) {
-      this.remoteReconnectError = sharedErr;
-    }
-  },
-
   enterRemote(cx) {
-    this.syncSharedRecovery();
     this.loadRemote(cx);
   },
 
@@ -179,19 +227,19 @@ export const remotePage = {
 
   async refreshRemote() {
     const data = await herdr.remote.load();
-    this.remoteData = data ?? { remotes: [], docker_remotes: [], entries: [], active_remote: null, remote_errors: [], active_remote_error: null };
+    this.remoteData = data ?? emptyRemoteData();
     this.remoteLoadError = null;
+    const rev = this.remoteData?.reconcile_state?.revision ?? 0;
+    if (this.remoteData?.reconcile_state?.status === "done" && rev > this.remoteLastDoneRevision) {
+      this.remoteLastDoneRevision = rev;
+    }
     return this.remoteData;
   },
 
   loadRemote(cx) {
-    this.syncSharedRecovery();
     cx.spawn(async (cx) => {
       try {
         await this.refreshRemote();
-        if (this.pendingReconnect) {
-          await this.runReconnect("Reloaded");
-        }
       } catch (e) {
         this.remoteLoadError = String(e?.message || e);
       }
@@ -199,8 +247,17 @@ export const remotePage = {
     });
   },
 
+  cancelRemoteTest() {
+    if (this.remoteTestOwner && this.remoteTestSeq > 0) {
+      herdr.remote?.cancelDiscovery?.(this.remoteTestOwner, this.remoteTestSeq);
+    }
+    this.remoteTestSeq += 1;
+  },
+
   cancelRemoteEdit() {
     if (!this.remoteEdit) return false;
+    this.remoteEditGen++;
+    this.cancelRemoteTest();
     this.remoteEdit = null;
     this.remoteFormError = null;
     this.remoteTest = null;
@@ -226,6 +283,10 @@ export const remotePage = {
   },
 
   startRemoteEdit(r, cx) {
+    this.remoteEditGen++;
+    this.cancelRemoteTest();
+    this.remoteFormError = null;
+    this.remoteTest = null;
     if (r.kind === "docker") {
       this.remoteEdit = {
         mode: "edit",
@@ -235,8 +296,6 @@ export const remotePage = {
         user: r.user ?? "",
         name: r.name,
       };
-      this.remoteFormError = null;
-      this.remoteTest = null;
       this.remoteContainerInput?.set_value?.(r.container ?? "");
       this.remoteUserInput?.set_value?.(r.user ?? "");
       this.remoteNameInput?.set_value?.(r.name);
@@ -246,19 +305,39 @@ export const remotePage = {
       return;
     }
     const target = formatTarget(r);
+    if (r.kind === "ssh_docker") {
+      this.remoteEdit = {
+        mode: "edit",
+        kind: "ssh_docker",
+        original: r.name,
+        originalHost: r.host,
+        target,
+        key: r.key ?? "",
+        container: r.container ?? "",
+        user: r.container_user ?? "",
+        name: r.name,
+      };
+      this.remoteTargetInput?.set_value?.(target);
+      this.remoteKeyInput?.set_value?.(r.key ?? "");
+      this.remoteContainerInput?.set_value?.(r.container ?? "");
+      this.remoteUserInput?.set_value?.(r.container_user ?? "");
+      this.remoteNameInput?.set_value?.(r.name);
+      this.remoteFocused = "target";
+      this.remoteTargetInput?.focus?.();
+      cx.notify();
+      return;
+    }
     this.remoteEdit = {
       mode: "edit",
       kind: "ssh",
       original: r.name,
       originalHost: r.host,
       target,
-      key: r.key,
+      key: r.key ?? "",
       name: r.name,
     };
-    this.remoteFormError = null;
-    this.remoteTest = null;
     this.remoteTargetInput?.set_value?.(target);
-    this.remoteKeyInput?.set_value?.(r.key);
+    this.remoteKeyInput?.set_value?.(r.key ?? "");
     this.remoteNameInput?.set_value?.(r.name);
     this.remoteFocused = "target";
     this.remoteTargetInput?.focus?.();
@@ -266,6 +345,8 @@ export const remotePage = {
   },
 
   startRemoteDelete(r, cx) {
+    this.remoteEditGen++;
+    this.cancelRemoteTest();
     this.remoteEdit = { mode: "delete", name: r.name };
     this.remoteFormError = null;
     this.remoteTest = null;
@@ -274,15 +355,23 @@ export const remotePage = {
   },
 
   browseRemoteKey(cx) {
+    const gen = this.remoteEditGen;
+    const original = this.remoteEdit?.original ?? null;
     cx.spawn(async (cx) => {
       try {
         const picked = await herdr.pickFiles({ prompt: "Select SSH key" });
+        if (gen !== this.remoteEditGen || this.remoteEdit?.mode !== "edit" || this.remoteEdit.original !== original) return;
         if (picked && picked.length) {
+          this.remoteEditGen++;
+          this.cancelRemoteTest();
+          this.remoteEdit.key = picked[0];
           this.remoteKeyInput?.set_value?.(picked[0]);
-          if (this.remoteEdit?.mode === "edit") this.remoteEdit.key = picked[0];
+          this.remoteTest = null;
+          this.remoteFormError = null;
           cx.notify();
         }
       } catch (e) {
+        if (gen !== this.remoteEditGen || this.remoteEdit?.mode !== "edit" || this.remoteEdit.original !== original) return;
         this.remoteFormError = `File picker failed: ${String(e?.message || e)}`;
         cx.notify();
       }
@@ -310,17 +399,43 @@ export const remotePage = {
       if (err) return { error: err };
       return { entry };
     }
+
     const parsed = parseTarget(this.remoteEdit.target);
     if (parsed.error) return { error: parsed.error };
+    const rawKey = String(this.remoteEdit.key ?? "");
+    if (rawKey !== "" && !rawKey.trim()) return { error: "key must not be whitespace-only" };
     const rawName = String(this.remoteEdit.name ?? "");
     if (rawName !== rawName.trim()) return { error: "name must not have leading/trailing whitespace" };
+
+    if (this.remoteEdit.kind === "ssh_docker") {
+      const rawContainer = String(this.remoteEdit.container ?? "");
+      const rawCu = String(this.remoteEdit.user ?? "");
+      if (rawContainer !== rawContainer.trim()) return { error: "container must not have leading/trailing whitespace" };
+      if (rawCu !== "" && rawCu !== rawCu.trim()) return { error: "container_user must not have leading/trailing whitespace" };
+      const container = rawContainer.trim();
+      const name = rawName.trim() || (defaultNameFromHost ? `${parsed.host}/${container}` : "");
+      const entry = {
+        kind: "ssh_docker",
+        name,
+        host: parsed.host,
+        port: parsed.port,
+        user: parsed.user,
+        ...(rawKey ? { key: rawKey } : {}),
+        container,
+        ...(rawCu ? { container_user: rawCu } : {}),
+      };
+      const err = validateRemoteEntry(entry, { allowExistingBracketedHost: this.remoteEdit.originalHost });
+      if (err) return { error: err };
+      return { entry };
+    }
+
     const entry = {
       kind: "ssh",
       name: rawName.trim() || (defaultNameFromHost ? parsed.host : ""),
       host: parsed.host,
       port: parsed.port,
       user: parsed.user,
-      key: (this.remoteEdit.key ?? "").trim(),
+      ...(rawKey ? { key: rawKey } : {}),
     };
     const err = validateRemoteEntry(entry, { allowExistingBracketedHost: this.remoteEdit.originalHost });
     if (err) return { error: err };
@@ -335,35 +450,35 @@ export const remotePage = {
       cx.notify();
       return;
     }
+    const gen = this.remoteEditGen;
+    const original = this.remoteEdit?.original ?? null;
+    let seq = null;
+    if (this.remoteTestOwner) {
+      if (this.remoteTestSeq > 0) {
+        herdr.remote?.cancelDiscovery?.(this.remoteTestOwner, this.remoteTestSeq);
+      }
+      this.remoteTestSeq += 1;
+      seq = this.remoteTestSeq;
+    }
     this.remoteFormError = null;
     this.remoteTest = { status: "testing" };
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const result = await herdr.remote.testConnection(entry);
+        const opts = this.remoteTestOwner
+          ? { timeoutMs: 15000, discovery: { owner: this.remoteTestOwner, seq } }
+          : undefined;
+        const result = await herdr.remote.testConnection(entry, opts);
+        if (result?.cancelled || gen !== this.remoteEditGen || this.remoteEdit?.mode !== "edit" || this.remoteEdit.original !== original) return;
         this.remoteTest = result?.ok
           ? { status: "ok", message: `Connected (${result.version})` }
           : { status: "error", message: result?.error || "Connection failed" };
       } catch (e) {
+        if (gen !== this.remoteEditGen || this.remoteEdit?.mode !== "edit" || this.remoteEdit.original !== original) return;
         this.remoteTest = { status: "error", message: String(e?.message || e) };
       }
       cx.notify();
     });
-  },
-
-  async runReconnect(prefix = "Saved") {
-    try {
-      await herdr.remote.reconnectNow();
-      this.pendingReconnect = false;
-      this.remoteReconnectError = null;
-      herdr.setShared?.("remote.pendingReconnect", false);
-      herdr.setShared?.("remote.reconnectError", null);
-    } catch (e) {
-      this.pendingReconnect = false;
-      this.remoteReconnectError = `${prefix}, but reconnect failed: ${String(e?.message || e)}`;
-      herdr.setShared?.("remote.pendingReconnect", false);
-      herdr.setShared?.("remote.reconnectError", this.remoteReconnectError);
-    }
   },
 
   saveRemoteEdit(cx) {
@@ -375,6 +490,8 @@ export const remotePage = {
       return;
     }
     const original = this.remoteEdit.original || null;
+    this.remoteEditGen++;
+    this.cancelRemoteTest();
     this.remoteBusy = true;
     this.remoteFormError = null;
     this.remoteWriteError = null;
@@ -399,7 +516,7 @@ export const remotePage = {
       }
 
       try {
-        const res = await herdr.remote.saveRemote(entry, original);
+        const res = await herdr.remote.saveRemote(entry, original, { reconcile: true });
         if (res && res.error) throw new Error(res.error);
       } catch (e) {
         this.remoteFormError = String(e?.message || e);
@@ -412,21 +529,12 @@ export const remotePage = {
       this.remoteFormError = null;
       this.remoteTest = null;
       this.remoteFocused = null;
-      this.pendingReconnect = true;
-      this.remoteReconnectError = null;
-      herdr.setShared?.("remote.pendingReconnect", true);
-      herdr.setShared?.("remote.reconnectError", null);
 
       try {
         await this.refreshRemote();
       } catch (e) {
         this.remoteLoadError = `Saved, but failed to reload remotes: ${String(e?.message || e)}`;
-        this.remoteBusy = false;
-        cx.notify();
-        return;
       }
-
-      await this.runReconnect("Saved");
       this.remoteBusy = false;
       cx.notify();
     });
@@ -434,14 +542,14 @@ export const remotePage = {
 
   confirmDeleteRemote(name, cx) {
     if (this.remoteBusy) return;
-    const wasActive = (this.remoteData?.active_remote ?? null) === name;
+    this.remoteEditGen++;
     this.remoteBusy = true;
     this.remoteWriteError = null;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        await herdr.remote.removeRemote(name);
+        await herdr.remote.removeRemote(name, { reconcile: true });
       } catch (e) {
         this.remoteWriteError = String(e?.message || e);
         this.remoteBusy = false;
@@ -453,24 +561,11 @@ export const remotePage = {
       this.remoteFormError = null;
       this.remoteTest = null;
       this.remoteFocused = null;
-      if (wasActive) {
-        this.pendingReconnect = true;
-        this.remoteReconnectError = null;
-        herdr.setShared?.("remote.pendingReconnect", true);
-        herdr.setShared?.("remote.reconnectError", null);
-      }
 
       try {
         await this.refreshRemote();
       } catch (e) {
         this.remoteLoadError = `Removed, but failed to reload remotes: ${String(e?.message || e)}`;
-        this.remoteBusy = false;
-        cx.notify();
-        return;
-      }
-
-      if (this.pendingReconnect) {
-        await this.runReconnect("Removed active remote");
       }
       this.remoteBusy = false;
       cx.notify();
@@ -487,7 +582,7 @@ export const remotePage = {
 
     cx.spawn(async (cx) => {
       try {
-        await herdr.remote.setActiveRemote(target);
+        await herdr.remote.setActiveRemote(target, { reconcile: true });
       } catch (e) {
         this.remoteWriteError = String(e?.message || e);
         this.remoteBusy = false;
@@ -495,20 +590,11 @@ export const remotePage = {
         return;
       }
 
-      this.pendingReconnect = true;
-      this.remoteReconnectError = null;
-      herdr.setShared?.("remote.pendingReconnect", true);
-      herdr.setShared?.("remote.reconnectError", null);
       try {
         await this.refreshRemote();
       } catch (e) {
         this.remoteLoadError = `Switched target, but failed to reload remotes: ${String(e?.message || e)}`;
-        this.remoteBusy = false;
-        cx.notify();
-        return;
       }
-
-      await this.runReconnect("Switched target");
       this.remoteBusy = false;
       cx.notify();
     });
@@ -521,9 +607,6 @@ export const remotePage = {
     cx.spawn(async (cx) => {
       try {
         await this.refreshRemote();
-        if (this.pendingReconnect) {
-          await this.runReconnect("Reloaded");
-        }
       } catch (e) {
         this.remoteLoadError = String(e?.message || e);
       } finally {
@@ -533,20 +616,17 @@ export const remotePage = {
     });
   },
 
-  retryReconnect(cx) {
+  retryReconcile(revision, cx) {
     if (this.remoteBusy) return;
     this.remoteBusy = true;
+    this.remoteReconnectError = null;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await herdr.remote.reconnectNow();
-        this.pendingReconnect = false;
-        this.remoteReconnectError = null;
-        herdr.setShared?.("remote.pendingReconnect", false);
-        herdr.setShared?.("remote.reconnectError", null);
+        await herdr.remote.reconcileRetry(revision);
+        await this.refreshRemote().catch(() => {});
       } catch (e) {
-        this.remoteReconnectError = `Reconnect failed: ${String(e?.message || e)}`;
-        herdr.setShared?.("remote.reconnectError", this.remoteReconnectError);
+        this.remoteReconnectError = `Retry failed: ${String(e?.message || e)}`;
       } finally {
         this.remoteBusy = false;
         cx.notify();
@@ -565,12 +645,11 @@ export const remotePage = {
   },
 
   remoteRow(t, r, active) {
-    const isDocker = r.kind === "docker";
     const isActive = active === r.name;
     const editing = this.remoteEdit?.mode === "edit" && this.remoteEdit.original === r.name;
     const deleting = this.remoteEdit?.mode === "delete" && this.remoteEdit.name === r.name;
     const canSwitch = !isActive && !this.remoteBusy;
-    const subtitle = isDocker ? formatDockerTarget(r) : `${r.user}@${r.host}:${r.port} · ${r.key}`;
+    const subtitle = formatRemoteSubtitle(r);
 
     const controls = h_flex().flex_none().max_w_full().flex_wrap().gap(6).items_center()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -587,7 +666,7 @@ export const remotePage = {
     const row = v_flex().id(`st-remote-${r.name}`).w_full().min_h(54).px(16).py(12).gap(10)
       .when(canSwitch, (el) => el.cursor_pointer().hover((s) => s.bg(t.rowHover)).on_click((_e, cx) => this.switchRemote(r.name, cx)))
       .child(h_flex().gap(12).items_center().flex_wrap()
-        .child(this.iconBox(t, isDocker ? "box" : "network"))
+        .child(this.iconBox(t, remoteKindIcon(r.kind)))
         .child(v_flex().flex_grow(1).flex_basis(130).min_w(0).gap(3)
           .child(h_flex().gap(6).items_center()
             .child(div().text_size(13.5).font_medium().text_color(t.foreground).child(r.name)))
@@ -622,7 +701,7 @@ export const remotePage = {
         form
           .child(this.remoteInputField(t, "Target (account@IP:port)", this.remoteTargetInput, this.remoteFocused === "target", "st-remote-target-input"))
           .child(v_flex().gap(4)
-            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Key file"))
+            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Key file (optional)"))
             .child(h_flex().gap(8).items_center()
               .child(div().id("st-remote-key-input").flex_1().min_w(0)
                 .on_mouse_down("left", (_e, cx) => { this.remoteKeyInput?.focus?.(cx); cx.stop_propagation(); })
@@ -633,6 +712,11 @@ export const remotePage = {
                 cx?.stop_propagation?.();
                 this.browseRemoteKey(cx);
               }))));
+        if (this.remoteEdit.kind === "ssh_docker") {
+          form
+            .child(this.remoteInputField(t, "Container", this.remoteContainerInput, this.remoteFocused === "container", "st-remote-container-input"))
+            .child(this.remoteInputField(t, "Container user (optional)", this.remoteUserInput, this.remoteFocused === "user", "st-remote-user-input"));
+        }
       }
       form
         .child(this.remoteInputField(t, "Name", this.remoteNameInput, this.remoteFocused === "name", "st-remote-name-input"))
@@ -666,9 +750,32 @@ export const remotePage = {
     return this.renderRemote(cx, t);
   },
 
-  renderRemote(_cx, tOverride) {
+  renderRemote(cx, tOverride) {
     const t = tOverride || palette(herdr.theme());
-    const data = this.remoteData || { remotes: [], docker_remotes: [], entries: [], active_remote: null, remote_errors: [], active_remote_error: null };
+    const data = this.remoteData || emptyRemoteData();
+    const reconcile = herdr.remote?.reconcileState?.() ?? data.reconcile_state ?? null;
+
+    if (
+      reconcile?.status === "done"
+      && typeof reconcile.revision === "number"
+      && reconcile.revision > (this.remoteLastDoneRevision ?? 0)
+      && !this.remoteRefreshingDone
+      && cx?.spawn
+    ) {
+      this.remoteLastDoneRevision = reconcile.revision;
+      this.remoteRefreshingDone = true;
+      cx.spawn(async (cx) => {
+        try {
+          await this.refreshRemote();
+        } catch {
+          // Keep current view if background list refresh fails
+        } finally {
+          this.remoteRefreshingDone = false;
+          cx.notify();
+        }
+      });
+    }
+
     const entries = remoteEntries(data);
     const active = data.active_remote ?? null;
     const errors = data.remote_errors || [];
@@ -684,7 +791,7 @@ export const remotePage = {
 
     const errorRows = errors.map((e, i) => h_flex().id(`st-remote-err-${e.raw_name || i}`)
       .w_full().min_h(54).px(16).py(12).gap(12).items_center().opacity(0.65)
-      .child(this.iconBox(t, e.raw_value?.kind === "docker" ? "box" : "network"))
+      .child(this.iconBox(t, remoteKindIcon(e.raw_value?.kind)))
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(div().text_size(13.5).font_medium().text_color(t.foreground).child(e.raw_name || "Invalid remote"))
         .child(div().text_size(12).line_height("17px").text_color(t.danger).child(e.detail)))
@@ -708,14 +815,28 @@ export const remotePage = {
         .child(div().flex_1().min_w(0).child(this.notice(t, this.remoteLoadError)))
         .child(this.button(t, "st-remote-retry-load", "Retry", this.remoteBusy ? undefined : (_e, cx) => this.retryRefresh(cx))));
     }
+    if (reconcile) {
+      if (reconcile.status === "pending_refresh" || reconcile.status === "pending_reconnect" || reconcile.status === "reconnecting") {
+        footerItems.push(div().id("st-remote-reconciling").text_size(12).text_color(t.muted).child("Reconnecting to remote core…"));
+      } else if (reconcile.status === "refresh_failed") {
+        footerItems.push(h_flex().id("st-remote-reconcile-error").gap(8).items_center()
+          .child(div().flex_1().min_w(0).child(this.notice(t, `Saved, but failed to reload remotes: ${reconcile.error || "unknown error"}`)))
+          .child(this.button(t, "st-remote-retry-reconcile", "Retry", this.remoteBusy ? undefined : (_e, cx) => this.retryReconcile(reconcile.revision, cx))));
+      } else if (reconcile.status === "reconnect_failed") {
+        footerItems.push(h_flex().id("st-remote-reconcile-error").gap(8).items_center()
+          .child(div().flex_1().min_w(0).child(this.notice(t, `Reconnect failed: ${reconcile.error || "unknown error"}`)))
+          .child(this.button(t, "st-remote-retry-reconcile", "Retry reconnect", this.remoteBusy ? undefined : (_e, cx) => this.retryReconcile(reconcile.revision, cx))));
+      } else if (reconcile.status === "superseded") {
+        footerItems.push(div().id("st-remote-reconcile-superseded").text_size(12).text_color(t.muted)
+          .child(reconcile.error || "Settings changed externally; select a target to reconnect."));
+      }
+    }
     if (this.remoteReconnectError) {
-      footerItems.push(h_flex().gap(8).items_center()
-        .child(div().flex_1().min_w(0).child(this.notice(t, this.remoteReconnectError)))
-        .child(this.button(t, "st-remote-retry-reconnect", "Retry reconnect", this.remoteBusy ? undefined : (_e, cx) => this.retryReconnect(cx))));
+      footerItems.push(this.notice(t, this.remoteReconnectError));
     }
 
     return v_flex().gap(14)
-      .child(this.group(t, "Remote cores", rows, "Connect to a herdr-core running on a remote host over SSH or inside a local Docker container."))
+      .child(this.group(t, "Remote cores", rows, "Connect to a herdr-core running over SSH, inside a local Docker container, or inside a Docker container on a remote SSH host."))
       .when(footerItems.length > 0, (el) => el.child(v_flex().gap(8).px(2).children(footerItems)));
   },
 };

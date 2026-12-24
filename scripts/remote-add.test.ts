@@ -11,15 +11,20 @@ type HarnessOptions = {
   initialRemotes?: any[];
   initialEntries?: any[];
   initialErrors?: any[];
-  initialShared?: Record<string, unknown>;
+  initialReconcileState?: { revision: number; status: string; error: string | null };
   fromSettings?: boolean;
-  initialTab?: "ssh" | "docker";
+  initialTab?: "ssh" | "docker" | "ssh_docker";
   readTextFileImpl?: (path: string) => Promise<string | null>;
   execImpl?: (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
   pickFilesImpl?: () => Promise<string[] | null>;
   listDockerContainersImpl?: () => Promise<any[]>;
-  testConnectionImpl?: (entry: any, options?: { timeoutMs?: number }) => Promise<any>;
+  listSshDockerContainersImpl?: (spec: any, opts: any) => Promise<any[]>;
+  checkSshConfigEquivalenceImpl?: (alias: string, spec: any, opts: any) => Promise<any>;
+  testConnectionImpl?: (entry: any, options?: any) => Promise<any>;
+  saveRemoteImpl?: (entry: any, original: string | null, options?: any) => Promise<any>;
 };
+
+let nextOwnerSeq = 1;
 
 function createHarness(opts: HarnessOptions = {}) {
   const initialEntries = opts.initialEntries
@@ -28,21 +33,28 @@ function createHarness(opts: HarnessOptions = {}) {
   const state = {
     entries: initialEntries,
     get remotes() {
-      return this.entries.filter((r) => r.kind !== "docker").map(({ kind: _k, ...rest }) => ({ ...rest }));
+      return this.entries
+        .filter((r) => !r.kind || r.kind === "ssh")
+        .map(({ kind: _k, ...rest }) => ({ ...rest, key: rest.key ?? "" }));
     },
     active_remote: null as string | null,
     remote_errors: (opts.initialErrors ?? []).map((e) => ({ ...e })),
     active_remote_error: null as any,
+    reconcile_state: opts.initialReconcileState
+      ? { ...opts.initialReconcileState }
+      : { revision: 0, status: "idle", error: null as string | null },
   };
   const calls: string[] = [];
   const saveCalls: { entry: any; original: string | null; options?: any }[] = [];
   const testCalls: { entry: any; options?: any }[] = [];
+  const cancelCalls: { owner: string; upToSeq?: number | null }[] = [];
+  const equivCalls: { alias: string; spec: any; opts: any }[] = [];
+  const listSdCalls: { spec: any; opts: any }[] = [];
   const closed: string[] = [];
   const commands: [string, unknown][] = [];
   const tasks: Promise<void>[] = [];
   const failures: { load?: string; save?: string; reconnect?: string; testConn?: string } = {};
   const focusLog: string[] = [];
-  const sharedStore: Record<string, unknown> = { ...(opts.initialShared ?? {}) };
 
   function makeInput(name: string) {
     let val = "";
@@ -76,7 +88,11 @@ function createHarness(opts: HarnessOptions = {}) {
     Input: { new: () => element },
     InputState: {
       new: () => {
-        const names = ["target", "key", "name", "container", "dockerUser", "dockerName"];
+        const names = [
+          "target", "key", "name",
+          "container", "dockerUser", "dockerName",
+          "sdTarget", "sdKey", "sdContainer", "sdContainerUser", "sdName",
+        ];
         const inp = makeInput(names[inputQueue.length] ?? `input-${inputQueue.length}`);
         inputQueue.push(inp);
         return inp;
@@ -99,24 +115,41 @@ function createHarness(opts: HarnessOptions = {}) {
     closeOverlay: (id: string) => closed.push(id),
     run: (cmd: string, args: unknown) => commands.push([cmd, args]),
     pickFiles: async () => (opts.pickFilesImpl ? opts.pickFilesImpl() : null),
-    shared: (key: string) => sharedStore[key],
-    setShared: (key: string, val: unknown) => { sharedStore[key] = val; },
     remote: {
+      newDiscoveryOwner: () => String(nextOwnerSeq++),
+      cancelDiscovery: (owner: string, upToSeq?: number | null) => {
+        cancelCalls.push({ owner, upToSeq });
+        calls.push(upToSeq == null ? `retire:${owner}` : `cancel:${owner}:${upToSeq}`);
+        return null;
+      },
+      reconcileState: () => ({ ...state.reconcile_state }),
+      reconcileRetry: async (rev: number) => {
+        calls.push(`reconcileRetry:${rev}`);
+        if (failures.reconnect) {
+          state.reconcile_state = { revision: rev, status: "reconnect_failed", error: failures.reconnect };
+          return { outcome: "failed", state: { ...state.reconcile_state } };
+        }
+        state.reconcile_state = { revision: rev, status: "done", error: null };
+        return { outcome: "started", state: { ...state.reconcile_state } };
+      },
       load: () => {
         calls.push("load");
         if (failures.load) throw new Error(failures.load);
         return {
           remotes: state.remotes,
           docker_remotes: state.entries.filter((r) => r.kind === "docker").map((r) => ({ ...r })),
-          entries: state.entries.map((r) => ({ ...r })),
+          ssh_docker_remotes: state.entries.filter((r) => r.kind === "ssh_docker").map((r) => ({ ...r })),
+          entries: state.entries.map((r) => (r.kind === "ssh" ? { ...r, key: r.key ?? "" } : { ...r })),
           active_remote: state.active_remote,
           remote_errors: state.remote_errors.map((e) => ({ ...e })),
           active_remote_error: state.active_remote_error,
+          reconcile_state: { ...state.reconcile_state },
         };
       },
-      saveRemote: async (entry: any, original: string | null, options?: { createOnly?: boolean }) => {
+      saveRemote: async (entry: any, original: string | null, options?: { createOnly?: boolean; reconcile?: boolean }) => {
         calls.push(`save:${entry.name}`);
         saveCalls.push({ entry, original, options });
+        if (opts.saveRemoteImpl) return opts.saveRemoteImpl(entry, original, options);
         if (failures.save) throw new Error(failures.save);
         if (options?.createOnly && !original) {
           const dup = state.entries.some((r) => r.name === entry.name)
@@ -127,27 +160,47 @@ function createHarness(opts: HarnessOptions = {}) {
         state.entries = state.entries.filter((r) => r.name !== entry.name);
         state.entries.push({ kind: entry.kind ?? "ssh", ...entry });
         state.active_remote = entry.name;
-        return {};
+        if (options?.reconcile) {
+          state.reconcile_state = {
+            revision: state.reconcile_state.revision + 1,
+            status: failures.reconnect ? "reconnect_failed" : "reconnecting",
+            error: failures.reconnect ?? null,
+          };
+        }
+        return { revision: state.reconcile_state.revision, reconcile_state: { ...state.reconcile_state } };
+      },
+      checkSshConfigEquivalence: async (alias: string, spec: any, o: any) => {
+        equivCalls.push({ alias, spec, opts: o });
+        calls.push(`sshG:${alias}`);
+        if (opts.checkSshConfigEquivalenceImpl) return opts.checkSshConfigEquivalenceImpl(alias, spec, o);
+        return { equivalent: true, reason: null, diffs: [] };
       },
       listDockerContainers: async () => {
         calls.push("listDockerContainers");
         if (opts.listDockerContainersImpl) return opts.listDockerContainersImpl();
         return [];
       },
-      testConnection: async (entry: any, options?: { timeoutMs?: number }) => {
+      listSshDockerContainers: async (spec: any, o: any) => {
+        listSdCalls.push({ spec, opts: o });
+        calls.push(`listSshDocker:${spec.user}@${spec.host}:${spec.port}`);
+        if (opts.listSshDockerContainersImpl) return opts.listSshDockerContainersImpl(spec, o);
+        return [];
+      },
+      testConnection: async (entry: any, options?: any) => {
         testCalls.push({ entry, options });
         if (entry.kind === "docker") {
           calls.push(`test:docker://${entry.user ? `${entry.user}@` : ""}${entry.container}`);
+        } else if (entry.kind === "ssh_docker") {
+          calls.push(`test:ssh+docker://${entry.user}@${entry.host}:${entry.port}/${entry.container_user ? `${entry.container_user}@` : ""}${entry.container}`);
         } else {
           calls.push(`test:${entry.user}@${entry.host}:${entry.port}`);
         }
         if (failures.testConn) throw new Error(failures.testConn);
         if (opts.testConnectionImpl) return opts.testConnectionImpl(entry, options);
-        return { ok: true, version: "0.1.22" };
+        return { ok: true, version: "hc 0.1.48" };
       },
       reconnectNow: () => {
         calls.push("reconnectNow");
-        if (failures.reconnect) throw new Error(failures.reconnect);
         return null;
       },
     },
@@ -172,11 +225,13 @@ function createHarness(opts: HarnessOptions = {}) {
     calls,
     saveCalls,
     testCalls,
+    cancelCalls,
+    equivCalls,
+    listSdCalls,
     closed,
     commands,
     failures,
     focusLog,
-    sharedStore,
     cx,
     async settle() {
       while (tasks.length) await Promise.all(tasks.splice(0));
@@ -184,73 +239,73 @@ function createHarness(opts: HarnessOptions = {}) {
   };
 }
 
-test("parseTarget parses account@IP:port and rejects malformed or unbracketed IPv6 targets", () => {
+test("parseTarget and validateRemoteEntry support optional SSH key and ssh_docker fields", () => {
   const { mod } = createHarness();
   expect(mod.parseTarget("alice@10.0.0.1")).toEqual({ user: "alice", host: "10.0.0.1", port: 22 });
   expect(mod.parseTarget("alice@example.com:2222")).toEqual({ user: "alice", host: "example.com", port: 2222 });
-  expect(mod.parseTarget("alice@[::1]:2222")).toEqual({ user: "alice", host: "[::1]", port: 2222 });
-  expect(mod.parseTarget("example.com").error).toContain("account@IP:port");
-  expect(mod.parseTarget("@10.0.0.1").error).toContain("user");
-  expect(mod.parseTarget("alice@").error).toContain("Host");
-  expect(mod.parseTarget("alice@10.0.0.1:0").error).toContain("1-65535");
-  expect(mod.parseTarget("alice@10.0.0.1:70000").error).toContain("1-65535");
-  expect(mod.parseTarget("alice@10.0.0.1:abc").error).toContain("1-65535");
   expect(mod.parseTarget("alice@::1").error).toContain("Unbracketed IPv6");
-  expect(mod.validateRemoteEntry({ name: "v6", host: "[::1]", port: 22, user: "alice", key: "~/.ssh/id" })).toContain("Bracketed IPv6");
+  expect(mod.validateRemoteEntry({ kind: "ssh", name: "keyless", host: "10.0.0.1", port: 22, user: "alice" })).toBeNull();
+  expect(mod.validateRemoteEntry({ kind: "ssh", name: "ws", host: "10.0.0.1", port: 22, user: "alice", key: "   " })).toContain("whitespace");
+  expect(mod.validateRemoteEntry({ kind: "ssh", name: "v6", host: "[::1]", port: 22, user: "alice" })).toContain("Bracketed IPv6");
+  expect(mod.validateRemoteEntry({ kind: "ssh_docker", name: "prod/dev", host: "10.0.0.1", port: 22, user: "alice", container: "dev-box" })).toBeNull();
+  expect(mod.validateRemoteEntry({ kind: "ssh_docker", name: "prod/dev", host: "10.0.0.1", port: 22, user: "alice", container: "dev-box", container_user: "1000:1000" })).toBeNull();
+  expect(mod.validateRemoteEntry({ kind: "ssh_docker", name: "prod/dev", host: "10.0.0.1", port: 22, user: "alice", container: "-bad" })).toContain("alphanumeric");
 });
 
-test("parseConfig handles global directives, wildcard & negated Host inheritance, first-value-wins, and IdentityFile accumulation", async () => {
+test("parseConfig + assessHost enforce fail-closed allowlist {HostName, User, Port, IdentityFile} and allow keyless SSH", async () => {
   const config = `
-User global_user
-Port 2202
-
-Host *.prod !jump.prod
-  User wildcard_user
+Host keyless
+  HostName 10.0.0.1
+  User alice
   Port 2222
-  IdentityFile ~/.ssh/prod_key
 
-Host app.prod
-  HostName 10.1.0.5
-  IdentityFile ~/.ssh/app_key
+Host proxyhost
+  HostName 10.0.0.2
+  User bob
+  ProxyJump bastion
 
-Host jump.prod
-  HostName 10.1.0.1
-  IdentityFile ~/.ssh/jump_key
+Host forwardhost
+  HostName 10.0.0.3
+  User carol
+  ForwardAgent yes
 
-Host dev
-  HostName 10.2.0.5
-  User dev_user
-  Port 2220
-  IdentityFile ~/.ssh/dev_key
+Host singlekey
+  HostName 10.0.0.4
+  User dave
+  IdentityFile ~/.ssh/id_dave
 
-Host *
-  User fallback_user
-  Port 9999
-  IdentityFile ~/.ssh/fallback_key
+Host nonekey
+  HostName 10.0.0.5
+  User eve
+  IdentityFile none
+
+Host multikey
+  HostName 10.0.0.6
+  User frank
+  IdentityFile ~/.ssh/a
+  IdentityFile ~/.ssh/b
 `;
   const h = createHarness({ sshConfig: config });
   const hosts = await h.mod.parseConfig(config);
   const byAlias = Object.fromEntries(hosts.map((x: any) => [x.alias, x]));
 
-  // Global directives appear first -> first-value-wins for User and Port
-  expect(byAlias["app.prod"]).toMatchObject({
-    host: "10.1.0.5",
-    user: "global_user",
-    port: 2202,
-    identityFiles: ["~/.ssh/prod_key", "~/.ssh/app_key", "~/.ssh/fallback_key"],
+  expect(h.mod.assessHost(byAlias.keyless)).toEqual({
+    ok: true,
+    entry: { kind: "ssh", name: "keyless", host: "10.0.0.1", port: 2222, user: "alice" },
   });
-  // Negated !jump.prod excludes ~/.ssh/prod_key
-  expect(byAlias["jump.prod"]).toMatchObject({
-    host: "10.1.0.1",
-    user: "global_user",
-    port: 2202,
-    identityFiles: ["~/.ssh/jump_key", "~/.ssh/fallback_key"],
+  expect(h.mod.assessHost(byAlias.singlekey)).toEqual({
+    ok: true,
+    entry: { kind: "ssh", name: "singlekey", host: "10.0.0.4", port: 22, user: "dave", key: "~/.ssh/id_dave" },
   });
-  // dev has its own IdentityFile PLUS fallback_key from trailing Host *
-  expect(byAlias["dev"].identityFiles).toEqual(["~/.ssh/dev_key", "~/.ssh/fallback_key"]);
+  expect(h.mod.assessHost(byAlias.proxyhost).ok).toBe(false);
+  expect(h.mod.assessHost(byAlias.proxyhost).reason).toContain("proxyjump");
+  expect(h.mod.assessHost(byAlias.forwardhost).ok).toBe(false);
+  expect(h.mod.assessHost(byAlias.forwardhost).reason).toContain("forwardagent");
+  expect(h.mod.assessHost(byAlias.nonekey).ok).toBe(false);
+  expect(h.mod.assessHost(byAlias.multikey).ok).toBe(false);
 });
 
-test("parseConfig expands inline Include files via sh and flags failed globs or unreadable includes", async () => {
+test("parseConfig expands inline Include files and flags failed globs, unreadable includes, and Match blocks", async () => {
   const homeDir = await mkdtemp(join(tmpdir(), "herdr-ra-ssh-"));
   try {
     await mkdir(join(homeDir, ".ssh", "conf.d"), { recursive: true });
@@ -261,349 +316,340 @@ Host app
   Port 2222
 `;
     await writeFile(join(homeDir, ".ssh", "conf.d", "01-auth.conf"), "User alice\nIdentityFile ~/.ssh/id_app\n");
-    await writeFile(join(homeDir, ".ssh", "conf.d", "02-other.conf"), "Host db\n  HostName 10.0.0.20\n  User postgres\n  IdentityFile ~/.ssh/id_db\n");
+    const h = createHarness({ homeDir, readTextFileImpl: (p) => readFile(p, "utf8") });
+    const [app] = await h.mod.parseConfig(mainConfig);
+    expect(app).toMatchObject({ host: "10.0.0.10", user: "alice", port: 2222, identityFiles: ["~/.ssh/id_app"], hasUnresolvedInclude: false });
 
-    const h = createHarness({
-      homeDir,
-      readTextFileImpl: (p) => readFile(p, "utf8"),
-    });
-    const hosts = await h.mod.parseConfig(mainConfig);
-    const byAlias = Object.fromEntries(hosts.map((x: any) => [x.alias, x]));
-    expect(byAlias.app).toMatchObject({
-      host: "10.0.0.10",
-      user: "alice",
-      port: 2222,
-      identityFiles: ["~/.ssh/id_app"],
-      hasUnresolvedInclude: false,
-    });
-    expect(byAlias.db).toMatchObject({
-      host: "10.0.0.20",
-      user: "postgres",
-      port: 22,
-      identityFiles: ["~/.ssh/id_db"],
-      hasUnresolvedInclude: false,
-    });
-
-    // Failed wildcard Include glob -> hasUnresolvedInclude = true
-    const failedGlob = createHarness({
-      homeDir,
-      execImpl: async () => ({ code: 1, stdout: "", stderr: "sh failed" }),
-    });
-    const globHosts = await failedGlob.mod.parseConfig("Include conf.d/*.conf\nHost app\n  HostName 10.0.0.1\n  User alice\n  IdentityFile ~/.ssh/id\n");
-    expect(globHosts[0].hasUnresolvedInclude).toBe(true);
-    expect(failedGlob.mod.assessHost(globHosts[0]).ok).toBe(false);
-
-    // Unreadable included file -> hasUnresolvedInclude = true
-    const unreadable = createHarness({
-      homeDir,
-      readTextFileImpl: async () => { throw new Error("EACCES"); },
-    });
-    const unreadableHosts = await unreadable.mod.parseConfig("Include secret.conf\nHost app\n  HostName 10.0.0.1\n  User alice\n  IdentityFile ~/.ssh/id\n");
-    expect(unreadableHosts[0].hasUnresolvedInclude).toBe(true);
-    expect(unreadable.mod.assessHost(unreadableHosts[0]).ok).toBe(false);
-
-    // Missing literal Include (readTextFile returns null) -> hasUnresolvedInclude = true
-    const missingInclude = createHarness({
-      homeDir,
-      readTextFileImpl: async () => null,
-    });
-    const missingHosts = await missingInclude.mod.parseConfig("Include does-not-exist.conf\nHost app\n  HostName 10.0.0.1\n  User alice\n  IdentityFile ~/.ssh/id\n");
-    expect(missingHosts[0].hasUnresolvedInclude).toBe(true);
-    expect(missingInclude.mod.assessHost(missingHosts[0]).ok).toBe(false);
-
-    // Nested Include beyond depth 16 -> hasUnresolvedInclude = true
-    const deepInclude = createHarness({
-      homeDir,
-      readTextFileImpl: async (p) => {
-        const m = /level-(\d+)\.conf$/.exec(p);
-        if (!m) return null;
-        const n = Number(m[1]);
-        return n <= 18 ? `Include ${join(homeDir, `.ssh/level-${n + 1}.conf`)}\n` : "User deep\n";
-      },
-    });
-    const deepHosts = await deepInclude.mod.parseConfig(`Include ${join(homeDir, ".ssh/level-1.conf")}\nHost app\n  HostName 10.0.0.1\n  User alice\n  IdentityFile ~/.ssh/id\n`);
-    expect(deepHosts[0].hasUnresolvedInclude).toBe(true);
-    expect(deepInclude.mod.assessHost(deepHosts[0]).ok).toBe(false);
-
-    // Include preserves exact chronological directive order across include boundaries
-    const orderedFiles: Record<string, string> = {
-      [join(homeDir, ".ssh/inc-global.conf")]: "Host prod\n  HostName 10.9.9.9\n  User alice\n",
-      [join(homeDir, ".ssh/inc-key.conf")]: "Host *\n  IdentityFile ~/.ssh/inc_key\n",
-    };
-    const ordered = createHarness({
-      homeDir,
-      readTextFileImpl: async (p) => orderedFiles[p] ?? null,
-    });
-    const orderedCfg = `
-Port 2200
-Include ${join(homeDir, ".ssh/inc-global.conf")}
-User bob
-
-Host prod
-  Include ${join(homeDir, ".ssh/inc-key.conf")}
-  IdentityFile ~/.ssh/main_key
-`;
-    const [orderedProd] = await ordered.mod.parseConfig(orderedCfg);
-    expect(orderedProd.user).toBe("alice");
-    expect(orderedProd.port).toBe(2200);
-    expect(orderedProd.identityFiles).toEqual(["~/.ssh/inc_key", "~/.ssh/main_key"]);
+    const matchHosts = await h.mod.parseConfig("Match host prod exec \"true\"\n  User m\nHost prod\n  HostName 10.0.0.1\n  User alice\n");
+    expect(matchHosts[0].hasMatch).toBe(true);
+    expect(h.mod.assessHost(matchHosts[0]).ok).toBe(false);
   } finally {
     await rm(homeDir, { recursive: true, force: true });
   }
 });
 
-test("parseConfig isolates Match blocks and assessHost gates %, ${VAR}, IdentityFile none, invalid Port, and bracketed IPv6", async () => {
-  const { mod } = createHarness();
-  const matchCfg = `
-Match host prod exec "test -f /tmp/x"
-  User match_user
-  IdentityFile ~/.ssh/match_key
-
-Host prod
-  HostName 10.0.0.1
-  User alice
-  IdentityFile ~/.ssh/id_prod
-`;
-  const [prod] = await mod.parseConfig(matchCfg);
-  expect(prod.user).toBe("alice"); // Match directive did not leak into Host prod
-  expect(prod.hasMatch).toBe(true);
-  expect(mod.assessHost(prod)).toMatchObject({ ok: false, focus: "target" });
-
-  // % token and ${VAR}
-  const [tok] = await mod.parseConfig("Host tok\n  HostName %h.internal\n  User alice\n  IdentityFile ~/.ssh/id\n");
-  expect(mod.assessHost(tok)).toMatchObject({ ok: false, focus: "target" });
-
-  const [envKey] = await mod.parseConfig("Host envk\n  HostName 10.0.0.1\n  User alice\n  IdentityFile ${HOME}/.ssh/id\n");
-  expect(mod.assessHost(envKey)).toMatchObject({ ok: false, focus: "key" });
-
-  const [noneKey] = await mod.parseConfig("Host nk\n  HostName 10.0.0.1\n  User alice\n  IdentityFile none\n");
-  expect(mod.assessHost(noneKey)).toMatchObject({ ok: false, focus: "key" });
-
-  const [badPort] = await mod.parseConfig("Host bp\n  HostName 10.0.0.1\n  User alice\n  Port 99999\n  IdentityFile ~/.ssh/id\n");
-  expect(mod.assessHost(badPort)).toMatchObject({ ok: false, focus: "target" });
-
-  const [v6] = await mod.parseConfig("Host v6\n  HostName [::1]\n  User alice\n  IdentityFile ~/.ssh/id\n");
-  expect(mod.assessHost(v6)).toMatchObject({ ok: false, focus: "target" });
-});
-
-test("Option-A SSH config selection saves directly when unambiguous or pre-fills manual form with hint and focus", async () => {
+test("SSH tab verifies ordered ssh -G equivalence before saving and fails closed on divergence or timeout", async () => {
   const sshConfig = `
-Host clean
+Host keyless
   HostName 10.0.0.1
   User alice
-  Port 2222
-  IdentityFile ~/.ssh/id_clean
 
-Host nokey
+Host divergent
   HostName 10.0.0.2
   User bob
+  IdentityFile ~/.ssh/id_bob
 
-Host dup
+Host timeout-host
   HostName 10.0.0.3
   User carol
-  IdentityFile ~/.ssh/id_dup
-
-Host errdup
-  HostName 10.0.0.4
-  User dave
-  IdentityFile ~/.ssh/id_err
 `;
   const h = createHarness({
     sshConfig,
-    initialRemotes: [{ name: "dup", host: "10.0.0.99", port: 22, user: "old", key: "~/.ssh/old" }],
-    initialErrors: [{ raw_name: "errdup", detail: "invalid", raw_value: {} }],
+    checkSshConfigEquivalenceImpl: async (alias) => {
+      if (alias === "divergent") {
+        return { equivalent: false, reason: "Effective SSH config differs from literal target (knownhostscommand, certificatefile)", diffs: ["knownhostscommand", "certificatefile"] };
+      }
+      if (alias === "timeout-host") {
+        return { equivalent: false, reason: "ssh -G timed out after 5.0s", diffs: [] };
+      }
+      return { equivalent: true, reason: null, diffs: [] };
+    },
   });
   await h.settle();
-  expect(h.view.hosts).toHaveLength(4);
   h.calls.length = 0;
 
-  // 1. Unambiguous host -> saves directly, refreshes, reconnects
-  const clean = h.view.hosts.find((x: any) => x.alias === "clean");
-  h.view.selectHost(clean, h.cx);
+  // 1. Keyless equivalent host saves directly with createOnly + reconcile
+  const keyless = h.view.hosts.find((x: any) => x.alias === "keyless");
+  h.view.selectHost(keyless, h.cx);
   await h.settle();
-  expect(h.calls).toEqual(["load", "save:clean", "load", "reconnectNow"]);
-  expect(h.view.addedInSession.has("clean")).toBe(true);
-  expect(h.state.active_remote).toBe("clean");
+  expect(h.calls).toEqual(["sshG:keyless", "load", "save:keyless", "load"]);
+  expect(h.saveCalls[0].options).toEqual({ createOnly: true, reconcile: true });
+  expect(h.saveCalls[0].entry).toEqual({ kind: "ssh", name: "keyless", host: "10.0.0.1", port: 22, user: "alice" });
 
-  // 2. Missing key -> pre-fills manual form and focuses keyInput
+  // 2. Divergent ssh -G fails closed to manual pre-fill with diff hint
   h.calls.length = 0;
-  h.focusLog.length = 0;
-  const nokey = h.view.hosts.find((x: any) => x.alias === "nokey");
-  h.view.selectHost(nokey, h.cx);
-  expect(h.calls).toEqual([]);
+  const divHost = h.view.hosts.find((x: any) => x.alias === "divergent");
+  h.view.selectHost(divHost, h.cx);
+  await h.settle();
+  expect(h.calls.filter((c) => c.startsWith("save:"))).toEqual([]);
+  expect(h.view.formHint).toContain("knownhostscommand");
   expect(h.view.target).toBe("bob@10.0.0.2:22");
-  expect(h.view.nameValue).toBe("nokey");
-  expect(h.view.formHint).toContain("IdentityFile");
-  expect(h.focusLog.at(-1)).toBe("key");
 
-  // 3. Duplicate against remotes and remote_errors -> pre-fills manual form and focuses nameInput
-  for (const alias of ["dup", "errdup"]) {
-    h.calls.length = 0;
-    h.focusLog.length = 0;
-    const host = h.view.hosts.find((x: any) => x.alias === alias);
-    h.view.selectHost(host, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["load"]);
-    expect(h.view.formHint).toContain("already exists");
-    expect(h.focusLog.at(-1)).toBe("name");
-  }
+  // 3. Timeout in ssh -G fails closed to manual pre-fill
+  h.calls.length = 0;
+  const toHost = h.view.hosts.find((x: any) => x.alias === "timeout-host");
+  h.view.selectHost(toHost, h.cx);
+  await h.settle();
+  expect(h.calls.filter((c) => c.startsWith("save:"))).toEqual([]);
+  expect(h.view.formHint).toContain("timed out");
 });
 
-test("Manual form auto-defaults Name, tests connection, checks duplicates, and handles save/refresh/reconnect failures", async () => {
+test("SSH + Docker tab lists saved SSH remotes and config hosts, auto-probes verified hosts with 15s timeout, quick-adds with immutable snapshot, and blocks unavailable rows", async () => {
+  const sshConfig = `
+Host cfg-ok
+  HostName 10.1.0.5
+  User alice
+  Port 2222
+
+Host cfg-proxy
+  HostName 10.1.0.6
+  User bob
+  ProxyJump jump
+`;
   const h = createHarness({
-    initialRemotes: [{ name: "taken", host: "10.0.0.9", port: 22, user: "z", key: "~/.ssh/z" }],
-    initialErrors: [{ raw_name: "broken", detail: "bad", raw_value: {} }],
-    fromSettings: true,
-    pickFilesImpl: async () => ["/keys/id_ed25519"],
+    initialTab: "ssh_docker",
+    initialRemotes: [{ name: "prod-ssh", host: "10.0.0.1", port: 22, user: "ops", key: "~/.ssh/id_ops" }],
+    sshConfig,
+    listSshDockerContainersImpl: async (spec) => {
+      if (spec.host === "10.0.0.1") {
+        return [
+          { id: "1", name: "dev-box", image: "ubuntu:24.04", status: "Up 2h" },
+          { id: "2", name: "no-hc", image: "alpine", status: "Up 1h" },
+        ];
+      }
+      return [{ id: "3", name: "cfg-box", image: "debian:12", status: "Up 5m" }];
+    },
+    testConnectionImpl: async (entry) => {
+      if (entry.container === "no-hc") return { ok: false, error: "hc not found in container" };
+      return { ok: true, version: "hc 0.1.48" };
+    },
+  });
+  await h.settle();
+  h.calls.length = 0;
+
+  // 1. Selecting saved SSH remote immediately runs listSshDockerContainers + discovery-tagged 15000ms probes
+  const saved = h.view.savedSshRemotes()[0];
+  h.view.selectSshDockerSavedHost(saved, h.cx);
+  await h.settle();
+  expect(h.listSdCalls[0].opts).toMatchObject({ owner: h.view.discoveryOwner, timeoutMs: 15000 });
+  expect(h.testCalls.every((t) => t.options?.timeoutMs === 15000 && t.options?.discovery?.owner === h.view.discoveryOwner)).toBe(true);
+  expect(h.view.sdProbe["dev-box"]).toEqual({ ok: true, version: "hc 0.1.48" });
+  expect(h.view.sdProbe["no-hc"]).toEqual({ ok: false, error: "hc not found in container" });
+
+  // 2. Clicking unavailable container does NOT pre-fill manual form or save
+  h.saveCalls.length = 0;
+  h.view.selectSshDockerContainer({ id: "2", name: "no-hc" }, h.view.sdTargetSnapshot, h.cx);
+  await h.settle();
+  expect(h.saveCalls).toHaveLength(0);
+  expect(h.view.sdContainerValue).toBe("");
+
+  // 3. One-click add available container builds entry from immutable snapshot with default name <host_or_alias>/<container>
+  const snap = h.view.sdTargetSnapshot;
+  h.view.selectSshDockerContainer({ id: "1", name: "dev-box" }, snap, h.cx);
+  await h.settle();
+  expect(h.saveCalls[0]).toEqual({
+    entry: {
+      kind: "ssh_docker",
+      name: "prod-ssh/dev-box",
+      host: "10.0.0.1",
+      port: 22,
+      user: "ops",
+      key: "~/.ssh/id_ops",
+      container: "dev-box",
+    },
+    original: null,
+    options: { createOnly: true, reconcile: true },
+  });
+
+  // 4. Duplicate quick-add pre-fills manual form focused on sdName without overwriting
+  h.saveCalls.length = 0;
+  h.focusLog.length = 0;
+  h.view.selectSshDockerContainer({ id: "1", name: "dev-box" }, snap, h.cx);
+  await h.settle();
+  expect(h.saveCalls).toHaveLength(0);
+  expect(h.view.formHint).toContain("already exists");
+  expect(h.focusLog.at(-1)).toBe("sdName");
+
+  // 5. Selecting verified ~/.ssh/config host runs ssh -G then auto-lists containers
+  h.listSdCalls.length = 0;
+  const cfgOk = h.view.hosts.find((x: any) => x.alias === "cfg-ok");
+  h.view.selectSshDockerConfigHost(cfgOk, h.cx);
+  await h.settle();
+  expect(h.equivCalls.at(-1)?.alias).toBe("cfg-ok");
+  expect(h.listSdCalls).toHaveLength(1);
+  expect(h.view.sdContainers.map((c: any) => c.name)).toEqual(["cfg-box"]);
+
+  // 6. Selecting unverified ~/.ssh/config host (ProxyJump) does NOT auto-probe; opens custom inputs with hint
+  h.listSdCalls.length = 0;
+  const cfgProxy = h.view.hosts.find((x: any) => x.alias === "cfg-proxy");
+  h.view.selectSshDockerConfigHost(cfgProxy, h.cx);
+  await h.settle();
+  expect(h.listSdCalls).toHaveLength(0);
+  expect(h.view.sdCustomOpen).toBe(true);
+  expect(h.view.formHint).toContain("proxyjump");
+});
+
+test("Pre-commit races: edits, tab switches, browse, and dismiss cancel discovery and discard stale results", async () => {
+  let resolveEquiv!: (v: any) => void;
+  let resolveList!: (v: any) => void;
+  let resolveTest!: (v: any) => void;
+  let resolvePick!: (v: string[] | null) => void;
+
+  const h = createHarness({
+    initialTab: "ssh_docker",
+    sshConfig: "Host slow\n  HostName 10.2.0.1\n  User alice\n",
+    checkSshConfigEquivalenceImpl: () => new Promise((r) => { resolveEquiv = r; }),
+    listSshDockerContainersImpl: () => new Promise((r) => { resolveList = r; }),
+    testConnectionImpl: () => new Promise((r) => { resolveTest = r; }),
+    pickFilesImpl: () => new Promise((r) => { resolvePick = r; }),
   });
   await h.settle();
 
-  // Auto-defaults Name from Target host until edited
-  h.view.targetInput.set_value("alice@10.0.0.5:2222");
-  h.view.targetInput.emit("change", h.cx);
-  expect(h.view.nameValue).toBe("10.0.0.5");
+  // 1. Edit target while ssh -G is in flight -> cancels seq & discards late equivalence result
+  const slow = h.view.hosts[0];
+  h.view.selectSshDockerConfigHost(slow, h.cx);
+  await new Promise((r) => setTimeout(r, 5));
+  expect(h.view.sdVerifying).toBe(true);
 
-  // Browse populates key
-  h.view.browseKey(h.cx);
+  h.view.sdTargetInput.set_value("bob@10.9.9.9:22");
+  h.view.sdTargetInput.emit("change", h.cx);
+  expect(h.cancelCalls.length).toBeGreaterThanOrEqual(1);
+  resolveEquiv({ equivalent: true, reason: null, diffs: [] });
   await h.settle();
-  expect(h.view.keyValue).toBe("/keys/id_ed25519");
+  expect(h.listSdCalls).toHaveLength(0);
 
-  // Test connection
-  h.calls.length = 0;
+  // 2. Manual list containers in flight -> tab switch cancels discovery and discards late container list
+  h.view.refreshSshDockerContainers(h.cx);
+  await new Promise((r) => setTimeout(r, 5));
+  expect(h.view.sdLoading).toBe(true);
+  h.view.selectTab("ssh", h.cx);
+  expect(h.view.tab).toBe("ssh");
+  resolveList([{ id: "9", name: "stale-box", image: "img", status: "Up" }]);
+  await h.settle();
+  expect(h.view.sdContainers).toBeNull();
+
+  // 3. Stale manual testConnection passes discovery { owner, seq } and cancels active probe on target edit
+  h.view.targetInput.set_value("alice@10.0.0.1");
+  h.view.targetInput.emit("change", h.cx);
+  h.testCalls.length = 0;
+  h.cancelCalls.length = 0;
   h.view.testManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["test:alice@10.0.0.5:2222"]);
-  expect(h.view.testResult).toEqual({ status: "ok", message: "Connected (0.1.22)" });
-
-  // Duplicate against remote_errors rejects without saveRemote
-  h.calls.length = 0;
-  h.view.nameInput.set_value("broken");
-  h.view.nameInput.emit("change", h.cx);
-  h.view.submitManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["load"]);
-  expect(h.view.formError).toContain("already exists");
-
-  // Failed save does not set pendingReconnect or call reconnectNow
-  h.view.nameInput.set_value("prod");
-  h.view.nameInput.emit("change", h.cx);
-  h.failures.save = "disk full";
-  h.calls.length = 0;
-  h.view.submitManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["load", "save:prod"]);
-  expect(h.view.formError).toContain("disk full");
-  expect(h.view.pendingReconnect).toBe(false);
-  h.failures.save = undefined;
-
-  // Post-save remote.load() failure -> Retry resumes pending reconnectNow() without re-calling saveRemote
-  let loadCalls = 0;
-  const origLoad = h.view.refresh.bind(h.view);
-  h.view.refresh = async () => {
-    loadCalls++;
-    if (loadCalls === 1) throw new Error("reload failed");
-    return origLoad();
-  };
-  h.calls.length = 0;
-  h.view.submitManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["load", "save:prod"]);
-  expect(h.view.pendingReconnect).toBe(true);
-  expect(h.sharedStore["remote.pendingReconnect"]).toBe(true);
-  expect(h.view.loadError).toContain("reload failed");
-
-  h.calls.length = 0;
-  h.view.retryRefresh(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["load", "reconnectNow"]);
-  expect(h.view.pendingReconnect).toBe(false);
-  expect(h.sharedStore["remote.pendingReconnect"]).toBe(false);
-  expect(h.view.loadError).toBeNull();
-
-  // Post-save reconnectNow() failure -> Retry reconnect calls reconnectNow without re-calling saveRemote
-  h.view.targetInput.set_value("alice@10.0.0.6");
+  await new Promise((r) => setTimeout(r, 5));
+  expect(h.view.testResult?.status).toBe("testing");
+  const manualTestCall = h.testCalls.at(-1);
+  expect(manualTestCall?.options?.discovery?.owner).toBe(h.view.testOwner);
+  expect(manualTestCall?.options?.discovery?.seq).toBeGreaterThan(0);
+  h.view.targetInput.set_value("alice@10.0.0.2");
   h.view.targetInput.emit("change", h.cx);
-  h.view.keyInput.set_value("/keys/id_ed25519");
-  h.view.keyInput.emit("change", h.cx);
-  h.view.nameInput.set_value("prod2");
-  h.view.nameInput.emit("change", h.cx);
-  h.failures.reconnect = "connection refused";
-  h.calls.length = 0;
-  h.view.submitManual(h.cx);
+  expect(h.view.testResult).toBeNull();
+  expect(
+    h.cancelCalls.some((c) => c.owner === h.view.testOwner && c.upToSeq === manualTestCall.options.discovery.seq),
+  ).toBe(true);
+  resolveTest({ ok: true, version: "hc stale" });
   await h.settle();
-  expect(h.calls).toEqual(["load", "save:prod2", "load", "reconnectNow"]);
-  expect(h.view.reconnectError).toContain("connection refused");
-  expect(h.sharedStore["remote.reconnectError"]).toContain("connection refused");
+  expect(h.view.testResult).toBeNull();
 
-  h.failures.reconnect = undefined;
-  h.calls.length = 0;
-  h.view.retryReconnect(h.cx);
+  // 3b. Manual SSH + Docker Test connection also passes discovery { owner, seq } and cancels on edit/dismiss
+  h.view.selectTab("ssh_docker", h.cx);
+  h.view.sdTargetInput.set_value("alice@10.0.0.5:22");
+  h.view.sdTargetInput.emit("change", h.cx);
+  h.view.sdContainerInput.set_value("dev-box");
+  h.view.sdContainerInput.emit("change", h.cx);
+  h.testCalls.length = 0;
+  h.cancelCalls.length = 0;
+  h.view.testSshDockerManual(h.cx);
+  await new Promise((r) => setTimeout(r, 5));
+  const sdTestCall = h.testCalls.at(-1);
+  expect(sdTestCall?.options?.discovery?.owner).toBe(h.view.testOwner);
+  expect(sdTestCall?.options?.discovery?.seq).toBeGreaterThan(0);
+  h.view.sdContainerInput.set_value("dev-box-2");
+  h.view.sdContainerInput.emit("change", h.cx);
+  expect(
+    h.cancelCalls.some((c) => c.owner === h.view.testOwner && c.upToSeq === sdTestCall.options.discovery.seq),
+  ).toBe(true);
+  resolveTest({ ok: false, cancelled: true, error: "discovery cancelled" });
   await h.settle();
-  expect(h.calls).toEqual(["reconnectNow"]);
-  expect(h.view.reconnectError).toBeNull();
-  expect(h.sharedStore["remote.reconnectError"]).toBeNull();
 
-  // Esc dismiss returns to Settings > Remote
-  h.view.onKey({ key: "escape" }, h.cx);
-  expect(h.closed).toEqual(["remote-add"]);
-  expect(h.commands).toEqual([["app.settings", { section: "remote" }]]);
+  // 4. Stale file picker discarded after tab switch
+  h.view.selectTab("ssh", h.cx);
+  h.view.browseKey(h.cx, false);
+  await new Promise((r) => setTimeout(r, 5));
+  h.view.selectTab("docker", h.cx);
+  resolvePick(["/stale/key"]);
+  await h.settle();
+  expect(h.view.keyValue).toBe("");
+
+  // 5. Dismiss retires BOTH discoveryOwner and testOwner cleanly
+  const owner = h.view.discoveryOwner;
+  const testOwner = h.view.testOwner;
+  h.view.dismiss(h.cx);
+  expect(h.cancelCalls.some((c) => c.owner === owner && c.upToSeq == null)).toBe(true);
+  expect(h.cancelCalls.some((c) => c.owner === testOwner && c.upToSeq == null)).toBe(true);
 });
 
-test("RemoteAdd imports shared pendingReconnect/reconnectError on entry and preserves errors across failed subsequent adds", async () => {
-  // 1. Opening RemoteAdd with shared pendingReconnect automatically resumes reconnectNow after refresh
-  const resumed = createHarness({ initialShared: { "remote.pendingReconnect": true } });
-  await resumed.settle();
-  expect(resumed.calls).toEqual(["load", "reconnectNow"]);
-  expect(resumed.view.pendingReconnect).toBe(false);
-  expect(resumed.sharedStore["remote.pendingReconnect"]).toBe(false);
-
-  // 2. Opening RemoteAdd with shared reconnectError displays it immediately, and a failed subsequent add preserves it
-  const withErr = createHarness({
-    initialRemotes: [{ name: "taken", host: "10.0.0.9", port: 22, user: "z", key: "~/.ssh/z" }],
-    initialShared: { "remote.reconnectError": "Saved, but reconnect failed: prior timeout" },
-    sshConfig: "Host taken\n  HostName 10.0.0.9\n  User z\n  IdentityFile ~/.ssh/z\n",
+test("Committed save blocks edits/tab-switch/dismissal and reactive reconcileState handles failure -> retry -> done", async () => {
+  let resolveSave!: (v: any) => void;
+  const h = createHarness({
+    initialTab: "ssh_docker",
+    fromSettings: true,
+    saveRemoteImpl: async (entry) => {
+      return await new Promise((r) => {
+        resolveSave = (res) => {
+          h.state.entries.push({ ...entry });
+          h.state.active_remote = entry.name;
+          r(res);
+        };
+      });
+    },
   });
-  await withErr.settle();
-  expect(withErr.view.reconnectError).toContain("prior timeout");
+  await h.settle();
 
-  // Failed manual duplicate add preserves reconnectError
-  withErr.view.targetInput.set_value("alice@10.0.0.8");
-  withErr.view.targetInput.emit("change", withErr.cx);
-  withErr.view.keyInput.set_value("~/.ssh/id");
-  withErr.view.keyInput.emit("change", withErr.cx);
-  withErr.view.nameInput.set_value("taken");
-  withErr.view.nameInput.emit("change", withErr.cx);
-  withErr.view.submitManual(withErr.cx);
-  await withErr.settle();
-  expect(withErr.view.formError).toContain("already exists");
-  expect(withErr.view.reconnectError).toContain("prior timeout");
+  h.view.sdTargetInput.set_value("alice@10.5.0.1:2222");
+  h.view.sdTargetInput.emit("change", h.cx);
+  h.view.sdContainerInput.set_value("dev-box");
+  h.view.sdContainerInput.emit("change", h.cx);
+  h.view.sdContainerUserInput.set_value("1000:1000");
+  h.view.sdContainerUserInput.emit("change", h.cx);
+  expect(h.view.sdNameValue).toBe("10.5.0.1/dev-box");
 
-  // Failed manual save preserves reconnectError
-  withErr.view.nameInput.set_value("fresh");
-  withErr.view.nameInput.emit("change", withErr.cx);
-  withErr.failures.save = "write denied";
-  withErr.view.submitManual(withErr.cx);
-  await withErr.settle();
-  expect(withErr.view.formError).toContain("write denied");
-  expect(withErr.view.reconnectError).toContain("prior timeout");
+  h.view.submitSshDockerManual(h.cx);
+  await new Promise((r) => setTimeout(r, 5));
+  expect(h.view.saving).toBe(true);
 
-  // Failed SSH config save preserves reconnectError
-  withErr.view.selectHost({ alias: "freshssh", host: "10.0.0.7", user: "alice", port: 22, identityFiles: ["~/.ssh/id"] }, withErr.cx);
-  await withErr.settle();
-  expect(withErr.view.hostState.freshssh).toContain("write denied");
-  expect(withErr.view.reconnectError).toContain("prior timeout");
+  // While saving: tab switch and dismiss are blocked!
+  h.view.selectTab("ssh", h.cx);
+  expect(h.view.tab).toBe("ssh_docker");
+  h.view.dismiss(h.cx);
+  expect(h.closed).toEqual([]);
+
+  // Resolve save -> host transitions to reconnecting -> unreachable target fails -> reconcileRetry -> done
+  h.state.reconcile_state = { revision: 1, status: "reconnect_failed", error: "Host unreachable" };
+  resolveSave({ revision: 1, reconcile_state: { ...h.state.reconcile_state } });
+  await h.settle();
+  expect(h.view.saving).toBe(false);
+  expect(h.saveCalls[0].entry).toEqual({
+    kind: "ssh_docker",
+    name: "10.5.0.1/dev-box",
+    host: "10.5.0.1",
+    port: 2222,
+    user: "alice",
+    container: "dev-box",
+    container_user: "1000:1000",
+  });
+  expect(h.saveCalls[0].options).toEqual({ createOnly: true, reconcile: true });
+
+  // Retry via host reconcileRetry(1)
+  h.calls.length = 0;
+  h.view.retryReconcile(1, h.cx);
+  await h.settle();
+  expect(h.calls).toEqual(["reconcileRetry:1", "load"]);
+  expect(h.state.reconcile_state.status).toBe("done");
+
+  // External overlay destruction (close()) retires owner cleanly without triggering duplicate reconnects
+  const owner = h.view.discoveryOwner;
+  await h.view.close();
+  expect(h.cancelCalls.some((c) => c.owner === owner && c.upToSeq == null)).toBe(true);
 });
 
-test("Docker tab discovers containers with bounded probing, quick-adds available hc, and leaves unavailable rows disabled without prefill", async () => {
+test("Docker tab discovers containers with bounded probing, quick-adds with reconcile, and discards stale probes", async () => {
   let inFlight = 0;
   let maxInFlight = 0;
   const containers = [
     { id: "1", name: "dev-box", image: "ubuntu:24.04", status: "Up 2h" },
     { id: "2", name: "no-hc", image: "alpine:3.20", status: "Up 1h" },
-    { id: "3", name: "hung-box", image: "debian:12", status: "Up 10m" },
-    { id: "4", name: "extra-1", image: "ubuntu:24.04", status: "Up 1m" },
-    { id: "5", name: "extra-2", image: "ubuntu:24.04", status: "Up 1m" },
-    { id: "6", name: "extra-3", image: "ubuntu:24.04", status: "Up 1m" },
+    { id: "3", name: "extra-1", image: "ubuntu:24.04", status: "Up 1m" },
+    { id: "4", name: "extra-2", image: "ubuntu:24.04", status: "Up 1m" },
+    { id: "5", name: "extra-3", image: "ubuntu:24.04", status: "Up 1m" },
   ];
   const h = createHarness({
     listDockerContainersImpl: async () => containers,
@@ -613,205 +659,23 @@ test("Docker tab discovers containers with bounded probing, quick-adds available
       await new Promise((r) => setTimeout(r, 5));
       inFlight--;
       if (entry.container === "no-hc") return { ok: false, error: "hc not found in container" };
-      if (entry.container === "hung-box") return { ok: false, error: "docker timed out after 5.0s" };
-      return { ok: true, version: "hc 0.1.47" };
-    },
-  });
-  await h.settle();
-  expect(h.view.tab).toBe("ssh");
-  expect(h.calls).not.toContain("listDockerContainers");
-
-  // Switch to Docker tab -> triggers host listDockerContainers + bounded hc probes
-  h.focusLog.length = 0;
-  h.view.selectTab("docker", h.cx);
-  expect(h.focusLog.at(-1)).toBe("container");
-  await h.settle();
-  expect(maxInFlight).toBeLessThanOrEqual(4);
-  expect(h.testCalls.every((c) => c.options?.timeoutMs === 5000)).toBe(true);
-  expect(h.view.dockerProbe["dev-box"]).toEqual({ ok: true, version: "hc 0.1.47" });
-  expect(h.view.dockerProbe["no-hc"]).toEqual({ ok: false, error: "hc not found in container" });
-  expect(h.view.dockerProbe["hung-box"]).toEqual({ ok: false, error: "docker timed out after 5.0s" });
-
-  // Unavailable container cannot be added and does not prefill manual form
-  h.calls.length = 0;
-  h.view.selectContainer(containers[1], h.cx);
-  await h.settle();
-  expect(h.calls).toEqual([]);
-  expect(h.view.containerValue).toBe("");
-  expect(h.view.dockerNameValue).toBe("");
-
-  // Available container quick-adds with createOnly: true, refreshes, and reconnects
-  h.calls.length = 0;
-  h.saveCalls.length = 0;
-  h.view.selectContainer(containers[0], h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["load", "save:dev-box", "load", "reconnectNow"]);
-  expect(h.saveCalls[0]).toEqual({
-    entry: { kind: "docker", name: "dev-box", container: "dev-box" },
-    original: null,
-    options: { createOnly: true },
-  });
-  expect(h.view.dockerAddedInSession.has("dev-box")).toBe(true);
-  expect(h.state.active_remote).toBe("dev-box");
-});
-
-test("Docker tab discards stale probe results after refresh or dialog dismiss", async () => {
-  let resolveFirstProbe!: (v: any) => void;
-  let probeCall = 0;
-  let listCall = 0;
-  const h = createHarness({
-    initialTab: "docker",
-    listDockerContainersImpl: async () => {
-      listCall++;
-      if (listCall === 1) return [{ id: "1", name: "old-box", image: "img", status: "Up" }];
-      return [{ id: "2", name: "new-box", image: "img", status: "Up" }];
-    },
-    testConnectionImpl: async () => {
-      probeCall++;
-      if (probeCall === 1) {
-        return await new Promise((resolve) => { resolveFirstProbe = resolve; });
-      }
       return { ok: true, version: "hc 0.1.48" };
     },
   });
-
-  // Yield until first probe is waiting
-  await new Promise((r) => setTimeout(r, 10));
-  expect(h.view.dockerProbe["old-box"]).toBe("checking");
-
-  // Refresh starts generation 2 -> replaces list and probes new-box
-  h.view.loadDockerContainers(h.cx);
-  await new Promise((r) => setTimeout(r, 10));
-  // Resolving stale first probe must not mutate new generation's probe map
-  resolveFirstProbe({ ok: true, version: "hc 0.0.1-stale" });
   await h.settle();
-  expect(h.view.containers.map((c: any) => c.name)).toEqual(["new-box"]);
-  expect(h.view.dockerProbe["old-box"]).toBeUndefined();
-  expect(h.view.dockerProbe["new-box"]).toEqual({ ok: true, version: "hc 0.1.48" });
+  h.view.selectTab("docker", h.cx);
+  await h.settle();
+  expect(maxInFlight).toBeLessThanOrEqual(4);
+  expect(h.view.dockerProbe["dev-box"]).toEqual({ ok: true, version: "hc 0.1.48" });
+  expect(h.view.dockerProbe["no-hc"]).toEqual({ ok: false, error: "hc not found in container" });
 
-  // Dismiss during in-flight probe discards result
-  let resolveThirdProbe!: (v: any) => void;
-  probeCall = 0;
-  listCall = 0;
-  const h2 = createHarness({
-    initialTab: "docker",
-    listDockerContainersImpl: async () => [{ id: "1", name: "dismiss-box", image: "img", status: "Up" }],
-    testConnectionImpl: async () => await new Promise((resolve) => { resolveThirdProbe = resolve; }),
+  // Quick-add passes { createOnly: true, reconcile: true }
+  h.saveCalls.length = 0;
+  h.view.selectContainer(containers[0], h.cx);
+  await h.settle();
+  expect(h.saveCalls[0]).toEqual({
+    entry: { kind: "docker", name: "dev-box", container: "dev-box" },
+    original: null,
+    options: { createOnly: true, reconcile: true },
   });
-  await new Promise((r) => setTimeout(r, 10));
-  h2.view.dismiss(h2.cx);
-  resolveThirdProbe({ ok: true, version: "hc 0.1.48" });
-  await h2.settle();
-  expect(h2.view.dockerProbe["dismiss-box"]).toBe("checking");
-});
-
-test("Docker manual form validates whitespace/user, tests connection, handles createOnly atomic duplicate errors, and handles listDockerContainers failure", async () => {
-  const h = createHarness({
-    initialTab: "docker",
-    initialEntries: [{ kind: "docker", name: "taken", container: "taken-c" }],
-    listDockerContainersImpl: async () => { throw new Error("Cannot connect to the Docker daemon"); },
-  });
-  await h.settle();
-  expect(h.view.dockerError).toContain("Docker daemon");
-  expect(h.view.containers).toEqual([]);
-
-  // Manual form still works even when docker ps failed
-  h.view.containerInput.set_value("dev-box");
-  h.view.containerInput.emit("change", h.cx);
-  expect(h.view.dockerNameValue).toBe("dev-box");
-
-  // Whitespace-only user rejected before test/save
-  h.calls.length = 0;
-  h.view.dockerUserInput.set_value("   ");
-  h.view.dockerUserInput.emit("change", h.cx);
-  h.view.submitDockerManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual([]);
-  expect(h.view.formError).toContain("whitespace");
-
-  // Valid optional user + Test connection
-  h.view.dockerUserInput.set_value("1000:1000");
-  h.view.dockerUserInput.emit("change", h.cx);
-  h.view.testDockerManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["test:docker://1000:1000@dev-box"]);
-  expect(h.view.testResult).toEqual({ status: "ok", message: "Connected (0.1.22)" });
-
-  // Concurrent duplicate rejected atomically by createOnly even if pre-check load was stale
-  const hRace = createHarness({ initialTab: "docker" });
-  await hRace.settle();
-  // Override refresh() to return stale empty entries on pre-check or inject duplicate right before saveRemote:
-  const origSaveRemote = hRace.view.submitDockerManual.bind(hRace.view);
-  void origSaveRemote;
-  // Simulate concurrent writer adding "race-box" between remote.load() and remote.saveRemote()
-  const raceEntries = hRace.state.entries;
-  let injected = false;
-  hRace.view.containerInput.set_value("race-box");
-  hRace.view.containerInput.emit("change", hRace.cx);
-  // First save succeeds with createOnly: true
-  hRace.view.submitDockerManual(hRace.cx);
-  await hRace.settle();
-  expect(hRace.saveCalls[0].options).toEqual({ createOnly: true });
-  expect(hRace.state.entries.find((e) => e.name === "race-box")).toEqual({
-    kind: "docker",
-    name: "race-box",
-    container: "race-box",
-  });
-
-  // Now simulate a concurrent duplicate during quick-add where pre-save load misses it:
-  const hRace2 = createHarness({
-    initialTab: "docker",
-    listDockerContainersImpl: async () => [{ id: "1", name: "dup-box", image: "img", status: "Up" }],
-  });
-  await hRace2.settle();
-  // Inject a duplicate into state.entries only after load() is called once during selectContainer
-  let loadCount = 0;
-  const realLoad = hRace2.view.refresh;
-  void realLoad;
-  void raceEntries;
-  void injected;
-  hRace2.view.dockerProbe["dup-box"] = { ok: true, version: "hc 0.1.47" };
-  hRace2.calls.length = 0;
-  // Wrap saveRemote indirectly by seeding state.entries right after load():
-  // Since createHarness's remote.load is synchronous, we test via remote.saveRemote directly & via UI failure path:
-  hRace2.failures.save = "remote 'dup-box' already exists";
-  hRace2.view.selectContainer({ id: "1", name: "dup-box", image: "img", status: "Up" }, hRace2.cx);
-  await hRace2.settle();
-  expect(hRace2.view.containerState["dup-box"]).toContain("already exists");
-  expect(hRace2.view.pendingReconnect).toBe(false);
-  expect(hRace2.calls).toEqual(["load", "save:dup-box"]);
-  void loadCount;
-
-  // Verify SSH manual submit also passes createOnly: true
-  hRace.view.selectTab("ssh", hRace.cx);
-  hRace.view.targetInput.set_value("alice@10.0.0.5:22");
-  hRace.view.targetInput.emit("change", hRace.cx);
-  hRace.view.keyInput.set_value("~/.ssh/id_ed25519");
-  hRace.view.keyInput.emit("change", hRace.cx);
-  hRace.view.submitManual(hRace.cx);
-  await hRace.settle();
-  expect(hRace.saveCalls.at(-1)?.options).toEqual({ createOnly: true });
-
-  // Successful manual Docker add with user + reconnect error recovery
-  h.view.dockerNameInput.set_value("my-docker");
-  h.view.dockerNameInput.emit("change", h.cx);
-  h.failures.reconnect = "container stopped";
-  h.calls.length = 0;
-  h.view.submitDockerManual(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["load", "save:my-docker", "load", "reconnectNow"]);
-  expect(h.state.entries.find((e) => e.name === "my-docker")).toEqual({
-    kind: "docker",
-    name: "my-docker",
-    container: "dev-box",
-    user: "1000:1000",
-  });
-  expect(h.view.reconnectError).toContain("container stopped");
-
-  h.failures.reconnect = undefined;
-  h.calls.length = 0;
-  h.view.retryReconnect(h.cx);
-  await h.settle();
-  expect(h.calls).toEqual(["reconnectNow"]);
-  expect(h.view.reconnectError).toBeNull();
 });

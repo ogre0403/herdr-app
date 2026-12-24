@@ -418,8 +418,12 @@ exec "$@"
 
 /// Builds a command that runs `program` inside the active WSL distribution.
 pub fn command(program: impl AsRef<OsStr>, cwd: Option<&str>) -> Command {
-    let distro = active().unwrap_or_default();
-    let env = env();
+    command_for_distro(active().unwrap_or_default(), program, cwd)
+}
+
+/// Builds a command that runs `program` inside an explicitly captured WSL distribution.
+pub fn command_for_distro(distro: &str, program: impl AsRef<OsStr>, cwd: Option<&str>) -> Command {
+    let env = if active() == Some(distro) { env() } else { None };
     let home = env.as_ref().map_or_else(|| "~".into(), |e| e.home.to_string_lossy());
     let mut c = host_command();
     if !distro.is_empty() {

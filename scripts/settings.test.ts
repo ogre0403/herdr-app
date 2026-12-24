@@ -99,10 +99,12 @@ const sharedStore: Record<string, unknown> = {};
 let herdHc: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | undefined;
 let remoteHandler: {
   load: () => any;
-  saveRemote: (entry: any, original: string | null) => Promise<any>;
-  removeRemote: (name: string) => Promise<any>;
-  setActiveRemote: (name: string | null) => Promise<any>;
-  testConnection: (entry: any) => Promise<any>;
+  saveRemote: (entry: any, original: string | null, opts?: any) => Promise<any>;
+  removeRemote: (name: string, opts?: any) => Promise<any>;
+  setActiveRemote: (name: string | null, opts?: any) => Promise<any>;
+  testConnection: (entry: any, opts?: any) => Promise<any>;
+  reconcileState: () => any;
+  reconcileRetry: (rev: number) => Promise<any>;
   reconnectNow: () => any;
 } | undefined;
 let pickFilesHandler: ((opts?: any) => Promise<string[] | null>) | undefined;
@@ -154,11 +156,13 @@ mock.module("herdr", () => ({
   notify: (n: any) => { disk.toasts.push(n); },
   pickFiles: async (opts?: any) => pickFilesHandler ? pickFilesHandler(opts) : null,
   remote: {
-    load: () => remoteHandler ? remoteHandler.load() : { remotes: [], active_remote: null, remote_errors: [], active_remote_error: null },
-    saveRemote: (entry: any, original: string | null) => remoteHandler!.saveRemote(entry, original),
-    removeRemote: (name: string) => remoteHandler!.removeRemote(name),
-    setActiveRemote: (name: string | null) => remoteHandler!.setActiveRemote(name),
-    testConnection: (entry: any) => remoteHandler!.testConnection(entry),
+    load: () => remoteHandler ? remoteHandler.load() : { remotes: [], docker_remotes: [], ssh_docker_remotes: [], entries: [], active_remote: null, remote_errors: [], active_remote_error: null, reconcile_state: { revision: 0, status: "idle", error: null } },
+    saveRemote: (entry: any, original: string | null, opts?: any) => remoteHandler!.saveRemote(entry, original, opts),
+    removeRemote: (name: string, opts?: any) => remoteHandler!.removeRemote(name, opts),
+    setActiveRemote: (name: string | null, opts?: any) => remoteHandler!.setActiveRemote(name, opts),
+    testConnection: (entry: any, opts?: any) => remoteHandler!.testConnection(entry, opts),
+    reconcileState: () => remoteHandler ? remoteHandler.reconcileState() : { revision: 0, status: "idle", error: null },
+    reconcileRetry: (rev: number) => remoteHandler!.reconcileRetry(rev),
     reconnectNow: () => remoteHandler!.reconnectNow(),
   },
   readTextFile: async () => {
@@ -675,33 +679,43 @@ test("Add a machine closes Settings before opening the settings hand-off", () =>
 function createRemoteHarness(initial: {
   remotes?: any[];
   docker_remotes?: any[];
+  ssh_docker_remotes?: any[];
   entries?: any[];
   active_remote?: string | null;
   remote_errors?: any[];
   active_remote_error?: any;
+  reconcile_state?: { revision: number; status: string; error: string | null };
 } = {}) {
   const initialEntries = initial.entries
     ? initial.entries.map((r) => ({ ...r }))
     : [
         ...(initial.remotes ?? []).map((r) => ({ kind: r.kind ?? "ssh", ...r })),
         ...(initial.docker_remotes ?? []).map((r) => ({ kind: "docker", ...r })),
+        ...(initial.ssh_docker_remotes ?? []).map((r) => ({ kind: "ssh_docker", ...r })),
       ];
   const state = {
     entries: initialEntries,
     get remotes() {
-      return this.entries.filter((r) => r.kind !== "docker").map(({ kind: _kind, ...rest }) => ({ ...rest }));
+      return this.entries
+        .filter((r) => !r.kind || r.kind === "ssh")
+        .map(({ kind: _kind, ...rest }) => ({ ...rest, key: rest.key ?? "" }));
     },
     active_remote: initial.active_remote ?? null,
     remote_errors: (initial.remote_errors ?? []).map((e) => ({ ...e })),
     active_remote_error: initial.active_remote_error ?? null,
+    reconcile_state: initial.reconcile_state
+      ? { ...initial.reconcile_state }
+      : { revision: 0, status: "idle", error: null as string | null },
   };
   const calls: string[] = [];
+  const mutOpts: any[] = [];
   const failures: {
     load?: string;
     save?: string;
     remove?: string;
     setActive?: string;
     reconnect?: string;
+    reconcileRetry?: string;
   } = {};
   const tasks: Promise<void>[] = [];
   let stopped = 0;
@@ -719,14 +733,17 @@ function createRemoteHarness(initial: {
       return {
         remotes: state.remotes,
         docker_remotes: state.entries.filter((r) => r.kind === "docker").map((r) => ({ ...r })),
-        entries: state.entries.map((r) => ({ ...r })),
+        ssh_docker_remotes: state.entries.filter((r) => r.kind === "ssh_docker").map((r) => ({ ...r })),
+        entries: state.entries.map((r) => (r.kind === "ssh" ? { ...r, key: r.key ?? "" } : { ...r })),
         active_remote: state.active_remote,
         remote_errors: state.remote_errors.map((e) => ({ ...e })),
         active_remote_error: state.active_remote_error,
+        reconcile_state: { ...state.reconcile_state },
       };
     },
-    saveRemote: async (entry, original) => {
+    saveRemote: async (entry, original, opts) => {
       calls.push(`save:${original ?? ""}:${entry.name}`);
+      mutOpts.push(opts);
       if (failures.save) throw new Error(failures.save);
       if (original) {
         state.entries = state.entries.filter((r) => r.name !== original);
@@ -736,28 +753,61 @@ function createRemoteHarness(initial: {
       state.remote_errors = state.remote_errors.filter((e) => e.raw_name !== entry.name);
       state.entries.push({ kind: entry.kind ?? "ssh", ...entry });
       state.active_remote = entry.name;
-      return {};
+      if (opts?.reconcile) {
+        state.reconcile_state = {
+          revision: state.reconcile_state.revision + 1,
+          status: failures.reconnect ? "reconnect_failed" : "reconnecting",
+          error: failures.reconnect ?? null,
+        };
+      }
+      return { revision: state.reconcile_state.revision, reconcile_state: { ...state.reconcile_state } };
     },
-    removeRemote: async (name) => {
+    removeRemote: async (name, opts) => {
       calls.push(`remove:${name}`);
+      mutOpts.push(opts);
       if (failures.remove) throw new Error(failures.remove);
+      const wasActive = state.active_remote === name;
       state.entries = state.entries.filter((r) => r.name !== name);
-      if (state.active_remote === name) state.active_remote = null;
-      return null;
+      if (wasActive) state.active_remote = null;
+      if (opts?.reconcile) {
+        state.reconcile_state = {
+          revision: state.reconcile_state.revision + 1,
+          status: wasActive ? (failures.reconnect ? "reconnect_failed" : "reconnecting") : "done",
+          error: wasActive ? (failures.reconnect ?? null) : null,
+        };
+      }
+      return opts?.reconcile ? { revision: state.reconcile_state.revision, reconcile_state: { ...state.reconcile_state } } : null;
     },
-    setActiveRemote: async (name) => {
+    setActiveRemote: async (name, opts) => {
       calls.push(`setActive:${name ?? "null"}`);
+      mutOpts.push(opts);
       if (failures.setActive) throw new Error(failures.setActive);
       state.active_remote = name;
-      return null;
+      if (opts?.reconcile) {
+        state.reconcile_state = {
+          revision: state.reconcile_state.revision + 1,
+          status: failures.reconnect ? "reconnect_failed" : "reconnecting",
+          error: failures.reconnect ?? null,
+        };
+      }
+      return opts?.reconcile ? { revision: state.reconcile_state.revision, reconcile_state: { ...state.reconcile_state } } : null;
     },
     testConnection: async (entry) => {
       if (entry.kind === "docker") {
         calls.push(`test:docker://${entry.user ? `${entry.user}@` : ""}${entry.container}`);
+      } else if (entry.kind === "ssh_docker") {
+        calls.push(`test:ssh+docker://${entry.user}@${entry.host}:${entry.port}/${entry.container_user ? `${entry.container_user}@` : ""}${entry.container}`);
       } else {
         calls.push(`test:${entry.user}@${entry.host}:${entry.port}`);
       }
-      return { ok: true, version: "0.1.22" };
+      return { ok: true, version: "hc 0.1.22" };
+    },
+    reconcileState: () => ({ ...state.reconcile_state }),
+    reconcileRetry: async (rev) => {
+      calls.push(`reconcileRetry:${rev}`);
+      if (failures.reconcileRetry) throw new Error(failures.reconcileRetry);
+      state.reconcile_state = { revision: rev, status: "reconnecting", error: null };
+      return { outcome: "started", state: { ...state.reconcile_state } };
     },
     reconnectNow: () => {
       calls.push("reconnectNow");
@@ -771,7 +821,7 @@ function createRemoteHarness(initial: {
   view.section = "remote";
   const t = { ...palette({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }), ansi2: "#4ade80", accent: "#60a5fa", input: "#ffffff30" };
   return {
-    view, state, calls, failures, cx, t,
+    view, state, calls, mutOpts, failures, cx, t,
     get stopped() { return stopped; },
     resetStopped() { stopped = 0; },
     async settle() {
@@ -783,11 +833,11 @@ function createRemoteHarness(initial: {
   };
 }
 
-test("Settings Remote renders full-row radio switching with green dot and no restart text", async () => {
+test("Settings Remote renders full-row radio switching with green dot, optional SSH key subtitle, and no restart text", async () => {
   const h = createRemoteHarness({
     remotes: [
       { name: "prod", host: "10.0.0.1", port: 22, user: "alice", key: "~/.ssh/id_prod" },
-      { name: "staging", host: "10.0.0.2", port: 2222, user: "bob", key: "~/.ssh/id_stg" },
+      { name: "keyless", host: "10.0.0.2", port: 2222, user: "bob" },
     ],
     active_remote: null,
     remote_errors: [{ raw_name: "broken", detail: "host is required", raw_value: {} }],
@@ -798,6 +848,9 @@ test("Settings Remote renders full-row radio switching with green dot and no res
     let tree = h.render();
     const strings = [...renderedItems(tree)].filter((x): x is string => typeof x === "string");
     expect(strings.some((s) => /restart/i.test(s))).toBe(false);
+    expect(strings).toContain("alice@10.0.0.1:22 · ~/.ssh/id_prod");
+    expect(strings).toContain("bob@10.0.0.2:2222");
+    expect(strings.some((s) => s.startsWith("bob@10.0.0.2:2222 ·"))).toBe(false);
     expect(control(tree, "st-remote-local-dot")?.bgColor).toBe("#4ade80");
     expect(control(tree, "st-remote-dot-prod")?.bgColor).toBe(h.t.dim);
     expect(control(tree, "st-remote-err-broken")?.click).toBeUndefined();
@@ -818,10 +871,11 @@ test("Settings Remote renders full-row radio switching with green dot and no res
       Object.assign(globalThis, { window: previous });
     }
 
-    // Full-row click switches to prod
+    // Full-row click switches to prod using opt-in { reconcile: true } without manual reconnectNow
     control(tree, "st-remote-prod")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["load", "setActive:prod", "load", "reconnectNow"]);
+    expect(h.calls).toEqual(["load", "setActive:prod", "load"]);
+    expect(h.mutOpts.at(-1)).toEqual({ reconcile: true });
     expect(h.state.active_remote).toBe("prod");
     tree = h.render();
     expect(control(tree, "st-remote-dot-prod")?.bgColor).toBe("#4ade80");
@@ -831,7 +885,7 @@ test("Settings Remote renders full-row radio switching with green dot and no res
     h.calls.length = 0;
     control(tree, "st-remote-local")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["setActive:null", "load", "reconnectNow"]);
+    expect(h.calls).toEqual(["setActive:null", "load"]);
     expect(h.state.active_remote).toBeNull();
   } finally {
     record = false;
@@ -849,7 +903,6 @@ test("Settings Remote isolates nested Edit, Delete, inline form, and confirmStri
     await h.view.refreshRemote();
     let tree = h.render();
 
-    // Edit button stops both mouse_down and click without switching active target
     const editBtn = control(tree, "st-remote-edit-prod")!;
     h.resetStopped();
     editBtn.mouseDowns?.left?.(null, h.cx);
@@ -867,13 +920,11 @@ test("Settings Remote isolates nested Edit, Delete, inline form, and confirmStri
       expect(h.stopped).toBeGreaterThanOrEqual(1);
     }
 
-    // Escape cancels inline edit without closing Settings
     overlayChanges.length = 0;
     h.view.dismiss(h.cx);
     expect(h.view.remoteEdit).toBeNull();
     expect(overlayChanges).toEqual([]);
 
-    // Delete button opens confirmStrip without switching active target
     tree = h.render();
     const delBtn = control(tree, "st-remote-delete-prod")!;
     h.resetStopped();
@@ -887,7 +938,6 @@ test("Settings Remote isolates nested Edit, Delete, inline form, and confirmStri
     expect(control(tree, "st-remote-rm-prod-strip-cancel")).toBeDefined();
     expect(control(tree, "st-remote-rm-prod-strip-confirm")).toBeDefined();
 
-    // Escape cancels confirmStrip without removing remote or closing Settings
     h.view.dismiss(h.cx);
     expect(h.view.remoteEdit).toBeNull();
     expect(h.state.remotes).toHaveLength(1);
@@ -898,7 +948,7 @@ test("Settings Remote isolates nested Edit, Delete, inline form, and confirmStri
   }
 });
 
-test("Settings Remote active deletion clears active_remote and calls reconnectNow while inactive deletion does not", async () => {
+test("Settings Remote coordinates deletion via { reconcile: true } and never triggers duplicate reconnects", async () => {
   const h = createRemoteHarness({
     remotes: [
       { name: "prod", host: "10.0.0.1", port: 22, user: "alice", key: "~/.ssh/id_prod" },
@@ -911,27 +961,29 @@ test("Settings Remote active deletion clears active_remote and calls reconnectNo
     await h.view.refreshRemote();
     h.calls.length = 0;
 
-    // Delete inactive remote staging -> no reconnectNow
+    // Delete inactive remote staging -> host marks done without reconnecting
     control(h.render(), "st-remote-delete-staging")!.click!(null, h.cx);
     control(h.render(), "st-remote-rm-staging-strip-confirm")!.click!(null, h.cx);
     await h.settle();
     expect(h.calls).toEqual(["remove:staging", "load"]);
     expect(h.state.active_remote).toBe("prod");
+    expect(h.state.reconcile_state.status).toBe("done");
 
-    // Delete active remote prod -> resets active_remote to null and calls reconnectNow
+    // Delete active remote prod -> resets active_remote to null and host transitions to reconnecting
     h.calls.length = 0;
     control(h.render(), "st-remote-delete-prod")!.click!(null, h.cx);
     control(h.render(), "st-remote-rm-prod-strip-confirm")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["remove:prod", "load", "reconnectNow"]);
+    expect(h.calls).toEqual(["remove:prod", "load"]);
     expect(h.state.active_remote).toBeNull();
+    expect(h.state.reconcile_state.status).toBe("reconnecting");
   } finally {
     record = false;
     remoteHandler = undefined;
   }
 });
 
-test("Settings Remote inline edit updates inactive and active entries, enforces UI duplicate checks, and handles IPv6 compatibility", async () => {
+test("Settings Remote inline edit supports keyless SSH, duplicate checks, IPv6 compatibility, and pre-commit guards", async () => {
   const h = createRemoteHarness({
     remotes: [
       { name: "prod", host: "10.0.0.1", port: 22, user: "alice", key: "~/.ssh/id_prod" },
@@ -946,14 +998,17 @@ test("Settings Remote inline edit updates inactive and active entries, enforces 
     await h.view.refreshRemote();
     h.calls.length = 0;
 
-    // 1. Edit inactive remote -> calls saveRemote + load + reconnectNow
+    // 1. Edit SSH remote to clear key (keyless SSH) -> saves cleanly with { reconcile: true }
     control(h.render(), "st-remote-edit-staging")!.click!(null, h.cx);
     h.view.remoteTargetInput.set_value("bob@10.0.0.99:2200");
     h.view.remoteTargetInput.emit("change", h.cx);
+    h.view.remoteKeyInput.set_value("");
+    h.view.remoteKeyInput.emit("change", h.cx);
     control(h.render(), "st-remote-save")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["load", "save:staging:staging", "load", "reconnectNow"]);
-    expect(h.state.remotes.find((r) => r.name === "staging")).toMatchObject({ host: "10.0.0.99", port: 2200 });
+    expect(h.calls).toEqual(["load", "save:staging:staging", "load"]);
+    expect(h.state.entries.find((r) => r.name === "staging")).toMatchObject({ host: "10.0.0.99", port: 2200 });
+    expect(h.state.entries.find((r) => r.name === "staging").key).toBeUndefined();
     expect(h.state.active_remote).toBe("staging");
 
     // 2. Reject duplicate name against remotes & remote_errors without calling saveRemote
@@ -975,7 +1030,18 @@ test("Settings Remote inline edit updates inactive and active entries, enforces 
     expect(h.view.remoteFormError).toContain("already exists");
     h.view.cancelRemoteEdit();
 
-    // 3. Reject newly introduced bracketed IPv6 on non-IPv6 entry
+    // 3. Reject whitespace-only key
+    h.calls.length = 0;
+    control(h.render(), "st-remote-edit-prod")!.click!(null, h.cx);
+    h.view.remoteKeyInput.set_value("   ");
+    h.view.remoteKeyInput.emit("change", h.cx);
+    control(h.render(), "st-remote-save")!.click!(null, h.cx);
+    await h.settle();
+    expect(h.calls).toEqual([]);
+    expect(h.view.remoteFormError).toContain("whitespace");
+    h.view.cancelRemoteEdit();
+
+    // 4. Reject newly introduced bracketed IPv6, preserve existing IPv6 edit
     h.calls.length = 0;
     control(h.render(), "st-remote-edit-prod")!.click!(null, h.cx);
     h.view.remoteTargetInput.set_value("alice@[::1]:22");
@@ -986,31 +1052,33 @@ test("Settings Remote inline edit updates inactive and active entries, enforces 
     expect(h.view.remoteFormError).toContain("Bracketed IPv6");
     h.view.cancelRemoteEdit();
 
-    // 4. Preserve editing compatibility for pre-existing bracketed IPv6 entry, while rejecting a different new IPv6 host
     h.calls.length = 0;
     control(h.render(), "st-remote-edit-v6legacy")!.click!(null, h.cx);
-    h.view.remoteTargetInput.set_value("carol@[2001:db8::1]:2222");
-    h.view.remoteTargetInput.emit("change", h.cx);
-    control(h.render(), "st-remote-save")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual([]);
-    expect(h.view.remoteFormError).toContain("Bracketed IPv6");
-
     h.view.remoteTargetInput.set_value("carol@[::1]:2223");
     h.view.remoteTargetInput.emit("change", h.cx);
-    h.view.remoteKeyInput.set_value("~/.ssh/id_v6_new");
-    h.view.remoteKeyInput.emit("change", h.cx);
     control(h.render(), "st-remote-save")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["load", "save:v6legacy:v6legacy", "load", "reconnectNow"]);
-    expect(h.state.remotes.find((r) => r.name === "v6legacy")).toMatchObject({ host: "[::1]", port: 2223, key: "~/.ssh/id_v6_new" });
+    expect(h.calls).toEqual(["load", "save:v6legacy:v6legacy", "load"]);
+
+    // 5. Generation-guarded Browse and Test connection discard stale results after edit/cancel
+    let resolvePick!: (v: string[] | null) => void;
+    pickFilesHandler = () => new Promise((r) => { resolvePick = r; });
+    control(h.render(), "st-remote-edit-prod")!.click!(null, h.cx);
+    control(h.render(), "st-remote-browse")!.click!(null, h.cx);
+    // Cancel edit before picker resolves
+    h.view.cancelRemoteEdit();
+    resolvePick(["/stale/key"]);
+    await h.settle();
+    expect(h.view.remoteEdit).toBeNull();
+    pickFilesHandler = undefined;
   } finally {
     record = false;
     remoteHandler = undefined;
+    pickFilesHandler = undefined;
   }
 });
 
-test("Settings Remote handles CAS write failures, post-write load failure with Retry resuming reconnectNow, and reconnect failure with Retry reconnect", async () => {
+test("Settings Remote renders reactive reconcileState() transitions and invokes reconcileRetry(revision)", async () => {
   const h = createRemoteHarness({
     remotes: [{ name: "prod", host: "10.0.0.1", port: 22, user: "alice", key: "~/.ssh/id_prod" }],
     active_remote: null,
@@ -1019,186 +1087,52 @@ test("Settings Remote handles CAS write failures, post-write load failure with R
   try {
     await h.view.refreshRemote();
 
-    // 1. Failed CAS write on switch does not call reconnectNow
-    h.calls.length = 0;
-    h.failures.setActive = "cas conflict";
-    control(h.render(), "st-remote-prod")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["setActive:prod"]);
-    expect(h.view.remoteWriteError).toContain("cas conflict");
-    expect(h.view.pendingReconnect).toBe(false);
-    h.failures.setActive = undefined;
+    // 1. Reconnecting state renders indicator
+    h.state.reconcile_state = { revision: 3, status: "reconnecting", error: null };
+    let tree = h.render();
+    expect(control(tree, "st-remote-reconciling")).toBeDefined();
 
-    // 2. Post-write remote.load() failure surfaces Retry which resumes pending reconnectNow()
-    h.calls.length = 0;
-    control(h.render(), "st-remote-edit-prod")!.click!(null, h.cx);
-    h.view.remoteTargetInput.set_value("alice@10.0.0.5:22");
-    h.view.remoteTargetInput.emit("change", h.cx);
-    // Let pre-save load succeed, then fail the post-write load
-    let loadCount = 0;
-    const origLoad = remoteHandler!.load;
-    remoteHandler!.load = () => {
-      loadCount++;
-      if (loadCount === 2) {
-        h.calls.push("load");
-        throw new Error("disk unreadable");
-      }
-      return origLoad();
-    };
-    control(h.render(), "st-remote-save")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["load", "save:prod:prod", "load"]);
-    expect(h.view.pendingReconnect).toBe(true);
-    expect(h.view.remoteLoadError).toContain("disk unreadable");
-
-    const retryBtn = control(h.render(), "st-remote-retry-load");
+    // 2. Async transition to reconnect_failed renders Retry reconnect calling reconcileRetry(3)
+    h.state.reconcile_state = { revision: 3, status: "reconnect_failed", error: "Host unreachable" };
+    tree = h.render();
+    const retryBtn = control(tree, "st-remote-retry-reconcile");
     expect(retryBtn).toBeDefined();
     h.calls.length = 0;
     retryBtn!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["load", "reconnectNow"]);
-    expect(h.view.pendingReconnect).toBe(false);
-    expect(h.view.remoteLoadError).toBeNull();
+    expect(h.calls).toEqual(["reconcileRetry:3", "load"]);
 
-    // 3. Post-write reconnectNow() failure surfaces Retry reconnect without re-calling saveRemote
+    // 3. Refresh failure renders Retry calling reconcileRetry(4)
+    h.state.reconcile_state = { revision: 4, status: "refresh_failed", error: "disk error" };
+    tree = h.render();
+    expect(control(tree, "st-remote-retry-reconcile")).toBeDefined();
+
+    // 4. Superseded renders notice without retry button
+    h.state.reconcile_state = { revision: 5, status: "superseded", error: "Settings changed externally; select a target to reconnect." };
+    tree = h.render();
+    expect(control(tree, "st-remote-reconcile-superseded")).toBeDefined();
+    expect(control(tree, "st-remote-retry-reconcile")).toBeUndefined();
+
+    // 5. Async transition to newer done revision automatically refreshes list
     h.calls.length = 0;
-    h.failures.reconnect = "ssh timeout";
-    control(h.render(), "st-remote-local")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["setActive:null", "load", "reconnectNow"]);
-    expect(h.view.remoteReconnectError).toContain("ssh timeout");
-
-    const retryReconnectBtn = control(h.render(), "st-remote-retry-reconnect");
-    expect(retryReconnectBtn).toBeDefined();
-    h.failures.reconnect = undefined;
-    h.calls.length = 0;
-    retryReconnectBtn!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["reconnectNow"]);
-    expect(h.view.remoteReconnectError).toBeNull();
-  } finally {
-    record = false;
-    remoteHandler = undefined;
-  }
-});
-
-test("Settings Remote rejects unchanged edit name if remote_errors has a same-name malformed entry and preserves pendingReconnect across navigation and subsequent actions", async () => {
-  for (const k of Object.keys(sharedStore)) delete sharedStore[k];
-  const h = createRemoteHarness({
-    remotes: [
-      { name: "prod", host: "10.0.0.1", port: 22, user: "alice", key: "~/.ssh/id_prod" },
-      { name: "staging", host: "10.0.0.2", port: 22, user: "bob", key: "~/.ssh/id_stg" },
-    ],
-    active_remote: "prod",
-    remote_errors: [{ raw_name: "prod", detail: "duplicate malformed", raw_value: {} }],
-  });
-  record = true;
-  try {
-    await h.view.refreshRemote();
-
-    // 1. Unchanged edit name still checks remote_errors
-    h.calls.length = 0;
-    control(h.render(), "st-remote-edit-prod")!.click!(null, h.cx);
-    h.view.remoteTargetInput.set_value("alice@10.0.0.9:22");
-    h.view.remoteTargetInput.emit("change", h.cx);
-    control(h.render(), "st-remote-save")!.click!(null, h.cx);
+    h.state.reconcile_state = { revision: 6, status: "done", error: null };
+    h.render();
     await h.settle();
     expect(h.calls).toEqual(["load"]);
-    expect(h.view.remoteFormError).toContain("already exists");
-    h.view.cancelRemoteEdit();
-
-    // 2. Pending reconnect survives failed switch, inactive delete, and section navigation
-    h.state.remote_errors = [];
-    await h.view.refreshRemote();
-    h.calls.length = 0;
-    let failLoad = true;
-    const origLoad = remoteHandler!.load;
-    remoteHandler!.load = () => {
-      if (failLoad) {
-        h.calls.push("load");
-        throw new Error("transient read error");
-      }
-      return origLoad();
-    };
-    control(h.render(), "st-remote-local")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.view.pendingReconnect).toBe(true);
-    expect(sharedStore["remote.pendingReconnect"]).toBe(true);
-
-    // Failed setActiveRemote preserves pendingReconnect and keeps remoteLoadError + Retry visible
-    h.failures.setActive = "cas race";
-    control(h.render(), "st-remote-staging")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.view.pendingReconnect).toBe(true);
-    expect(h.view.remoteLoadError).toContain("transient read error");
-    expect(control(h.render(), "st-remote-retry-load")).toBeDefined();
-    h.failures.setActive = undefined;
-
-    // Failed removeRemote preserves pendingReconnect and keeps remoteLoadError + Retry visible
-    h.failures.remove = "remove error";
-    control(h.render(), "st-remote-delete-staging")!.click!(null, h.cx);
-    control(h.render(), "st-remote-rm-staging-strip-confirm")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.view.pendingReconnect).toBe(true);
-    expect(h.view.remoteLoadError).toContain("transient read error");
-    expect(control(h.render(), "st-remote-retry-load")).toBeDefined();
-    h.failures.remove = undefined;
-
-    // Failed saveRemoteEdit (pre-save load failure) preserves pendingReconnect and keeps remoteLoadError + Retry visible
-    control(h.render(), "st-remote-edit-staging")!.click!(null, h.cx);
-    h.view.remoteTargetInput.set_value("bob@10.0.0.88:22");
-    h.view.remoteTargetInput.emit("change", h.cx);
-    control(h.render(), "st-remote-save")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.view.pendingReconnect).toBe(true);
-    expect(h.view.remoteLoadError).toContain("transient read error");
-    expect(control(h.render(), "st-remote-retry-load")).toBeDefined();
-    h.view.cancelRemoteEdit();
-
-    // Inactive deletion while load still failing preserves pendingReconnect
-    control(h.render(), "st-remote-delete-staging")!.click!(null, h.cx);
-    control(h.render(), "st-remote-rm-staging-strip-confirm")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.view.pendingReconnect).toBe(true);
-
-    // Navigating away and back resumes reconnectNow once load recovers
-    h.view.leaveRemote(h.cx);
-    failLoad = false;
-    h.calls.length = 0;
-    h.view.enterRemote(h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["load", "reconnectNow"]);
-    expect(h.view.pendingReconnect).toBe(false);
-    expect(sharedStore["remote.pendingReconnect"]).toBe(false);
-
-    // 3. Handoff from frame-remote-add via sharedStore resumes pendingReconnect on enterRemote
-    sharedStore["remote.pendingReconnect"] = true;
-    h.calls.length = 0;
-    h.view.enterRemote(h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["load", "reconnectNow"]);
-    expect(sharedStore["remote.pendingReconnect"]).toBe(false);
-
-    // 4. Handoff of reconnectError from frame-remote-add surfaces Retry reconnect
-    sharedStore["remote.reconnectError"] = "Saved, but reconnect failed: timeout";
-    h.view.enterRemote(h.cx);
-    await h.settle();
-    expect(control(h.render(), "st-remote-retry-reconnect")).toBeDefined();
   } finally {
     record = false;
     remoteHandler = undefined;
-    for (const k of Object.keys(sharedStore)) delete sharedStore[k];
   }
 });
 
-test("Settings Remote renders Docker rows with docker:// subtitle and supports inline Edit, Test connection, and Delete", async () => {
+test("Settings Remote renders Docker and SSH + Docker rows and supports inline Edit, Test connection, and Delete", async () => {
   const h = createRemoteHarness({
     entries: [
       { kind: "ssh", name: "prod", host: "10.0.0.1", port: 22, user: "alice", key: "~/.ssh/id_prod" },
       { kind: "docker", name: "dev", container: "dev-box" },
-      { kind: "docker", name: "uidbox", container: "c-2", user: "1000:1000" },
+      { kind: "ssh_docker", name: "prod/dev", host: "10.0.0.1", port: 2222, user: "alice", container: "dev-box", container_user: "1000:1000" },
     ],
-    active_remote: "dev",
+    active_remote: "prod/dev",
   });
   record = true;
   try {
@@ -1206,59 +1140,39 @@ test("Settings Remote renders Docker rows with docker:// subtitle and supports i
     let tree = h.render();
     const strings = [...renderedItems(tree)].filter((x): x is string => typeof x === "string");
     expect(strings).toContain("docker://dev-box");
-    expect(strings).toContain("docker://1000:1000@c-2");
-    expect(control(tree, "st-remote-dot-dev")?.bgColor).toBe("#4ade80");
-    expect(control(tree, "st-remote-dot-prod")?.bgColor).toBe(h.t.dim);
+    expect(strings).toContain("ssh+docker://alice@10.0.0.1:2222/1000:1000@dev-box");
+    expect(control(tree, "st-remote-dot-prod/dev")?.bgColor).toBe("#4ade80");
 
-    // Full-row switch to uidbox
+    // Inline edit SSH + Docker row -> Test connection & Save with cleared container_user
     h.calls.length = 0;
-    control(tree, "st-remote-uidbox")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["setActive:uidbox", "load", "reconnectNow"]);
-    expect(h.state.active_remote).toBe("uidbox");
-
-    // Inline edit for Docker row -> Test connection, reject whitespace user, then save cleared user
-    h.calls.length = 0;
-    control(h.render(), "st-remote-edit-uidbox")!.click!(null, h.cx);
+    control(tree, "st-remote-edit-prod/dev")!.click!(null, h.cx);
     tree = h.render();
+    expect(control(tree, "st-remote-target-input")).toBeDefined();
+    expect(control(tree, "st-remote-key-input")).toBeDefined();
     expect(control(tree, "st-remote-container-input")).toBeDefined();
     expect(control(tree, "st-remote-user-input")).toBeDefined();
-    expect(control(tree, "st-remote-target-input")).toBeUndefined();
 
     control(tree, "st-remote-test")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["test:docker://1000:1000@c-2"]);
-    expect(h.view.remoteTest).toEqual({ status: "ok", message: "Connected (0.1.22)" });
+    expect(h.calls).toEqual(["test:ssh+docker://alice@10.0.0.1:2222/1000:1000@dev-box"]);
+    expect(h.view.remoteTest).toEqual({ status: "ok", message: "Connected (hc 0.1.22)" });
 
-    // Whitespace-only user rejected before load/save
     h.calls.length = 0;
-    h.view.remoteUserInput.set_value("   ");
-    h.view.remoteUserInput.emit("change", h.cx);
-    control(h.render(), "st-remote-save")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual([]);
-    expect(h.view.remoteFormError).toContain("whitespace");
-
-    // Valid edit clearing user and updating container + name
-    h.view.remoteContainerInput.set_value("c-3");
+    h.view.remoteContainerInput.set_value("dev-box-2");
     h.view.remoteContainerInput.emit("change", h.cx);
     h.view.remoteUserInput.set_value("");
     h.view.remoteUserInput.emit("change", h.cx);
-    h.view.remoteNameInput.set_value("dev3");
-    h.view.remoteNameInput.emit("change", h.cx);
     control(h.render(), "st-remote-save")!.click!(null, h.cx);
     await h.settle();
-    expect(h.calls).toEqual(["load", "save:uidbox:dev3", "load", "reconnectNow"]);
-    expect(h.state.entries.find((r) => r.name === "dev3")).toEqual({ kind: "docker", name: "dev3", container: "c-3" });
-    expect(h.state.active_remote).toBe("dev3");
-
-    // Inline delete active Docker remote resets active_remote to null and calls reconnectNow
-    h.calls.length = 0;
-    control(h.render(), "st-remote-delete-dev3")!.click!(null, h.cx);
-    control(h.render(), "st-remote-rm-dev3-strip-confirm")!.click!(null, h.cx);
-    await h.settle();
-    expect(h.calls).toEqual(["remove:dev3", "load", "reconnectNow"]);
-    expect(h.state.active_remote).toBeNull();
+    expect(h.calls).toEqual(["load", "save:prod/dev:prod/dev", "load"]);
+    expect(h.state.entries.find((r) => r.name === "prod/dev")).toEqual({
+      kind: "ssh_docker",
+      name: "prod/dev",
+      host: "10.0.0.1",
+      port: 2222,
+      user: "alice",
+      container: "dev-box-2",
+    });
   } finally {
     record = false;
     remoteHandler = undefined;

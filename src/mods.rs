@@ -560,6 +560,8 @@ pub enum Request {
     Refresh,
     /// Copies whose reads changed re-render (`snapshot_changed`).
     Changed,
+    /// Host remote reconciliation state transitioned; sync snapshot and re-render readers.
+    ReconcileStateChanged,
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
@@ -735,10 +737,71 @@ thread_local! {
     /// not act on the person's keys).
     static SHOWN_COPIES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static LIVE_READS: RefCell<HashMap<u64, Weak<RefCell<LiveReads>>>> = RefCell::new(HashMap::new());
+    static VIEW_DISCOVERY_OWNERS: RefCell<HashMap<u64, std::sync::Weak<ViewDiscoveryOwners>>> = RefCell::new(HashMap::new());
     /// How often each thing mods read has changed: a snapshot key, `shared\0<key>`.
     static REVISIONS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     static COPY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+struct ViewDiscoveryOwnersInner {
+    closed: bool,
+    owners: Vec<u64>,
+}
+
+/// Host-managed discovery owner lifetime guard bound to a loaded mod/overlay view copy.
+/// Retires every owner allocated by this view on explicit close OR `Drop` (including
+/// external overlay destruction, window close, mod reload, and allocation-vs-destruction races).
+pub(crate) struct ViewDiscoveryOwners {
+    inner: std::sync::Mutex<ViewDiscoveryOwnersInner>,
+}
+
+impl ViewDiscoveryOwners {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: std::sync::Mutex::new(ViewDiscoveryOwnersInner {
+                closed: false,
+                owners: Vec::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn allocate(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return crate::remote::new_retired_discovery_owner();
+        }
+        let id = crate::remote::new_discovery_owner();
+        inner.owners.push(id);
+        id
+    }
+
+    pub(crate) fn retire_all(&self) {
+        let drained: Vec<u64> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+            inner.owners.drain(..).collect()
+        };
+        for id in drained {
+            crate::remote::retire_discovery_owner(id);
+        }
+    }
+}
+
+impl Drop for ViewDiscoveryOwners {
+    fn drop(&mut self) {
+        self.retire_all();
+    }
+}
+
+pub fn retire_copy_discovery_owners(copy: u64) {
+    let owners = VIEW_DISCOVERY_OWNERS.with_borrow_mut(|map| {
+        map.retain(|_, v| v.strong_count() > 0);
+        map.remove(&copy).and_then(|w| w.upgrade())
+    });
+    if let Some(owners) = owners {
+        owners.retire_all();
+    }
 }
 
 pub struct Snapshot {
@@ -748,6 +811,7 @@ pub struct Snapshot {
     pub spaces: Value,
     pub machines: Value,
     pub remote: Value,
+    pub reconcile_state: Value,
     pub agents: Value,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
     pub panes: Value,
@@ -763,7 +827,22 @@ pub struct Snapshot {
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), remote: Value::Null, agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot {
+            layout: Value::Null,
+            layout_options: json!({}),
+            unavailable_layout_options: json!({}),
+            spaces: json!([]),
+            machines: json!([]),
+            remote: Value::Null,
+            reconcile_state: crate::remote::current_reconcile_value(),
+            agents: json!([]),
+            panes: json!([]),
+            program_backgrounds: HashMap::new(),
+            terminals: json!([]),
+            focused: Value::Null,
+            floats: json!({}),
+            window: Value::Null,
+        }
     }
 }
 
@@ -815,6 +894,15 @@ pub fn publish_machines(v: Value) -> bool {
 }
 pub fn publish_remote(v: Value) -> bool {
     publish("remote", |s| (std::mem::replace(&mut s.remote, v.clone()), v))
+}
+pub fn publish_reconcile_state(v: Value) -> bool {
+    publish("reconcile_state", |s| (std::mem::replace(&mut s.reconcile_state, v.clone()), v))
+}
+pub fn sync_reconcile_state_snapshot() -> bool {
+    publish_reconcile_state(crate::remote::current_reconcile_value())
+}
+pub fn notify_reconcile_state_changed() {
+    request(Request::ReconcileStateChanged);
 }
 pub fn publish_spaces(v: Value) -> bool {
     publish("spaces", |s| (std::mem::replace(&mut s.spaces, v.clone()), v))
@@ -1260,19 +1348,95 @@ fn run_remote_with_limit(machine: &str, command: &str, args: &[String], cwd: Opt
     Ok((code, bytes("stdout")?, bytes("stderr")?))
 }
 
-/// The agents a machine can start (`knownAgents()`), asked at most once a minute.
-fn known_agents(on: Option<String>, list: Vec<Value>) -> Result<Value, String> {
-    type InstalledCache = std::collections::HashMap<Option<String>, (std::time::Instant, Vec<String>, Vec<String>)>;
-    static SEEN: std::sync::Mutex<Option<InstalledCache>> = std::sync::Mutex::new(None);
-    let commands: Vec<String> = list.iter().filter_map(|a| a["run"][0].as_str().map(str::to_owned)).collect();
-    let cached = SEEN.lock().ok().and_then(|s| s.as_ref()?.get(&on).filter(|(at, checked, _)| at.elapsed().as_secs() < 60 && checked == &commands).map(|(_, _, v)| v.clone()));
-    let have = if let Some(cached) = cached { cached } else {
-        let found = crate::programs::installed(&commands, on.as_deref())?;
-        if let Ok(mut s) = SEEN.lock() {
-            s.get_or_insert_with(std::collections::HashMap::new).insert(on.clone(), (std::time::Instant::now(), commands, found.clone()));
+struct SingleGenInstalledCache {
+    generation: u64,
+    entries: std::collections::HashMap<Option<String>, (std::time::Instant, Vec<String>, Vec<String>)>,
+}
+
+impl SingleGenInstalledCache {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            entries: std::collections::HashMap::new(),
         }
-        found
-    };
+    }
+
+    fn ensure_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.entries.clear();
+            self.generation = generation;
+        }
+    }
+}
+
+static KNOWN_AGENTS_SEEN: std::sync::Mutex<Option<SingleGenInstalledCache>> = std::sync::Mutex::new(None);
+
+fn known_agents_with<Cap, Gen, Fetch>(
+    cache: &std::sync::Mutex<Option<SingleGenInstalledCache>>,
+    on: Option<String>,
+    list: Vec<Value>,
+    mut capture_conn: Cap,
+    mut current_gen: Gen,
+    mut fetch_installed: Fetch,
+) -> Result<Value, String>
+where
+    Cap: FnMut() -> (u64, crate::remote::ConnectedTarget, Option<String>),
+    Gen: FnMut() -> u64,
+    Fetch: FnMut(&crate::remote::ConnectedTarget, Option<&str>, &[String], Option<&str>) -> Result<Vec<String>, String>,
+{
+    let commands: Vec<String> = list.iter().filter_map(|a| a["run"][0].as_str().map(str::to_owned)).collect();
+    let mut have: Option<Vec<String>> = None;
+    for attempt in 0..2 {
+        let (conn_gen, target, wsl) = capture_conn();
+        let cached = cache.lock().ok().and_then(|mut guard| {
+            let state = guard.get_or_insert_with(|| SingleGenInstalledCache::new(conn_gen));
+            state.ensure_generation(conn_gen);
+            state
+                .entries
+                .get(&on)
+                .filter(|(at, checked, _)| at.elapsed().as_secs() < 60 && checked == &commands)
+                .map(|(_, _, v)| v.clone())
+        });
+        if let Some(cached) = cached {
+            if current_gen() == conn_gen {
+                have = Some(cached);
+                break;
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err("connection changed while checking installed agents".into());
+        }
+        let fetch_res = fetch_installed(&target, wsl.as_deref(), &commands, on.as_deref());
+        // Re-check connection generation for BOTH success AND failure before caching or returning.
+        if current_gen() != conn_gen {
+            if attempt == 0 {
+                continue;
+            }
+            return Err("connection changed while checking installed agents".into());
+        }
+        let found = fetch_res?;
+        if let Ok(mut guard) = cache.lock() {
+            if current_gen() != conn_gen {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err("connection changed while checking installed agents".into());
+            }
+            let state = guard.get_or_insert_with(|| SingleGenInstalledCache::new(conn_gen));
+            state.ensure_generation(conn_gen);
+            state.entries.insert(on.clone(), (std::time::Instant::now(), commands.clone(), found.clone()));
+        }
+        if current_gen() != conn_gen {
+            if attempt == 0 {
+                continue;
+            }
+            return Err("connection changed while checking installed agents".into());
+        }
+        have = Some(found);
+        break;
+    }
+    let have = have.ok_or_else(|| "connection changed while checking installed agents".to_owned())?;
     Ok(Value::Array(
         list.into_iter()
             .map(|mut a| {
@@ -1282,6 +1446,18 @@ fn known_agents(on: Option<String>, list: Vec<Value>) -> Result<Value, String> {
             })
             .collect(),
     ))
+}
+
+/// The agents a machine can start (`knownAgents()`), asked at most once a minute per connection generation.
+fn known_agents(on: Option<String>, list: Vec<Value>) -> Result<Value, String> {
+    known_agents_with(
+        &KNOWN_AGENTS_SEEN,
+        on,
+        list,
+        crate::remote::current_installed_connection_with_generation,
+        crate::remote::current_connection_generation,
+        crate::programs::installed_for_target,
+    )
 }
 
 /// A text file on this machine (or inside the active WSL distribution).
@@ -1438,6 +1614,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         copies.retain(|_, reads| reads.strong_count() > 0);
         copies.insert(copy, Rc::downgrade(&reads));
     });
+    let view_owners = ViewDiscoveryOwners::new();
+    VIEW_DISCOVERY_OWNERS.with_borrow_mut(|map| {
+        map.retain(|_, v| v.strong_count() > 0);
+        map.insert(copy, std::sync::Arc::downgrade(&view_owners));
+    });
     let props = inst.props.clone();
     let feedback_frame = inst.name == "frame-feedback";
     let settings_frame = inst.name == "frame-settings";
@@ -1571,19 +1752,36 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64)))
                 .filter(|&ms| ms > 0)
                 .map(|ms| Duration::from_millis(ms.min(600_000)));
+            let discovery = if let Some(d) = opts.get("discovery").filter(|v| !v.is_null()) {
+                let owner_raw = d.get("owner").and_then(|v| v.as_str()).ok_or_else(|| HostError::new("discovery.owner must be a string"))?;
+                let owner = crate::remote::parse_discovery_owner_id(owner_raw).map_err(HostError::new)?;
+                let seq = d.get("seq").and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))).ok_or_else(|| HostError::new("discovery.seq must be a non-negative integer"))?;
+                Some((owner, seq))
+            } else {
+                None
+            };
             Ok(async move {
                 // Run blocking probe off the JS thread
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
-                    let result = match timeout {
-                        Some(limit) => crate::remote::test_connection_with_timeout(&entry, limit),
-                        None => crate::remote::test_connection(&entry),
+                    let result = match discovery {
+                        Some((owner, seq)) => {
+                            let limit = timeout.unwrap_or(Duration::from_millis(crate::remote::SSH_DOCKER_PROBE_TIMEOUT_MS));
+                            crate::remote::test_connection_for_discovery(&entry, limit, owner, seq)
+                        }
+                        None => match timeout {
+                            Some(limit) => crate::remote::test_connection_with_timeout(&entry, limit),
+                            None => crate::remote::test_connection(&entry),
+                        },
                     };
                     let _ = tx.send_blocking(result);
                 });
                 let result = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?;
                 match result {
                     Ok(version) => Ok(to_host(&json!({"ok": true, "version": version}))),
+                    Err(error) if error == crate::remote::DISCOVERY_CANCELLED => {
+                        Ok(to_host(&json!({"ok": false, "cancelled": true, "error": error})))
+                    }
                     Err(error) => Ok(to_host(&json!({"ok": false, "error": error}))),
                 }
             })
@@ -1593,18 +1791,37 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let original = a.get(1).and_then(|v| match v { HostValue::Str(s) => Some(s.clone()), _ => None });
             let opts = a.get(2).map(from_host).unwrap_or(serde_json::Value::Null);
             let create_only = opts.get("createOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reconcile = opts.get("reconcile").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(async move {
-                // Use atomic save with original name / createOnly to handle rename & duplicate conflicts atomically
-                crate::settings::save_remote_and_activate_checked(original.as_deref(), &entry, create_only)
-                    .map_err(|e| HostError::new(e.to_string()))?;
-                Ok(to_host(&json!({})))
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let res = crate::remote::mutate_remote_settings(reconcile, true, move || {
+                        crate::settings::save_remote_and_activate_checked(original.as_deref(), &entry, create_only)
+                    });
+                    let _ = tx.send_blocking(res);
+                });
+                let (revision, state) = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?.map_err(HostError::new)?;
+                Ok(to_host(&json!({"revision": revision, "reconcile_state": state})))
             })
         })
         .async_function("remote.removeRemote", |a| {
             let name = a.string(0)?.to_owned();
+            let opts = a.get(1).map(from_host).unwrap_or(serde_json::Value::Null);
+            let reconcile = opts.get("reconcile").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(async move {
-                crate::settings::remove_remote(&name).map_err(|e| HostError::new(e.to_string()))?;
-                Ok(HostValue::Null)
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let res = crate::remote::mutate_remote_settings(reconcile, false, move || {
+                        crate::settings::remove_remote(&name)
+                    });
+                    let _ = tx.send_blocking(res);
+                });
+                let (revision, state) = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?.map_err(HostError::new)?;
+                if reconcile {
+                    Ok(to_host(&json!({"revision": revision, "reconcile_state": state})))
+                } else {
+                    Ok(HostValue::Null)
+                }
             })
         })
         .async_function("remote.setActiveRemote", |a| {
@@ -1612,15 +1829,100 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 Some(HostValue::Null) | None => None,
                 Some(_) => Some(a.string(0)?.to_owned()),
             };
+            let opts = a.get(1).map(from_host).unwrap_or(serde_json::Value::Null);
+            let reconcile = opts.get("reconcile").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(async move {
-                crate::settings::set_active_remote(name.as_deref()).map_err(|e| HostError::new(e.to_string()))?;
-                Ok(HostValue::Null)
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let res = crate::remote::mutate_remote_settings(reconcile, true, move || {
+                        crate::settings::set_active_remote(name.as_deref())
+                    });
+                    let _ = tx.send_blocking(res);
+                });
+                let (revision, state) = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?.map_err(HostError::new)?;
+                if reconcile {
+                    Ok(to_host(&json!({"revision": revision, "reconcile_state": state})))
+                } else {
+                    Ok(HostValue::Null)
+                }
             })
         })
         .function("remote.current", reader(reads.clone(), "remote", |s| &s.remote))
+        .function("remote.reconcileState", reader(reads.clone(), "reconcile_state", |s| &s.reconcile_state))
+        .async_function("remote.reconcileRetry", |a| {
+            let expected = a.integer(0)?;
+            let expected_rev = u64::try_from(expected).map_err(|_| HostError::new("expectedRevision must be non-negative"))?;
+            Ok(async move {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(crate::remote::reconcile_retry(expected_rev));
+                });
+                let res = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?;
+                Ok(to_host(&json!(res)))
+            })
+        })
         .function("remote.load", |_| {
-            let choices = crate::settings::load_connection_choices().map_err(|e| HostError::new(e))?;
+            let choices = crate::settings::load_connection_choices().map_err(HostError::new)?;
             Ok(to_host(&remote_load_value(choices)))
+        })
+        .function("remote.newDiscoveryOwner", move |_| {
+            Ok(HostValue::Str(view_owners.allocate().to_string()))
+        })
+        .function("remote.cancelDiscovery", |a| {
+            let owner_raw = a.string(0)?;
+            let owner = crate::remote::parse_discovery_owner_id(owner_raw).map_err(HostError::new)?;
+            let up_to_seq = match a.get(1) {
+                None | Some(HostValue::Null) => None,
+                Some(_) => {
+                    let seq = a.integer(1)?;
+                    Some(u64::try_from(seq).map_err(|_| HostError::new("upToSeq must be non-negative"))?)
+                }
+            };
+            crate::remote::cancel_discovery(owner, up_to_seq);
+            Ok(HostValue::Null)
+        })
+        .async_function("remote.listSshDockerContainers", |a| {
+            let spec: crate::remote::SshSpec = serde_json::from_value(from_host(a.value(0)?)).map_err(|e| HostError::new(e.to_string()))?;
+            let opts = a.get(1).map(from_host).unwrap_or(serde_json::Value::Null);
+            let owner_raw = opts.get("owner").and_then(|v| v.as_str()).ok_or_else(|| HostError::new("owner is required"))?;
+            let owner = crate::remote::parse_discovery_owner_id(owner_raw).map_err(HostError::new)?;
+            let seq = opts.get("seq").and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))).ok_or_else(|| HostError::new("seq must be a non-negative integer"))?;
+            let timeout = opts
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64)))
+                .filter(|&ms| ms > 0)
+                .map(|ms| Duration::from_millis(ms.min(600_000)))
+                .unwrap_or(crate::remote::SSH_DOCKER_PS_TIMEOUT);
+            Ok(async move {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(crate::remote::list_ssh_docker_containers_with_timeout(&spec, owner, seq, timeout));
+                });
+                let containers = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?.map_err(HostError::new)?;
+                Ok(to_host(&json!(containers)))
+            })
+        })
+        .async_function("remote.checkSshConfigEquivalence", |a| {
+            let alias = a.string(0)?.to_owned();
+            let spec: crate::remote::SshSpec = serde_json::from_value(from_host(a.value(1)?)).map_err(|e| HostError::new(e.to_string()))?;
+            let opts = a.get(2).map(from_host).unwrap_or(serde_json::Value::Null);
+            let owner_raw = opts.get("owner").and_then(|v| v.as_str()).ok_or_else(|| HostError::new("owner is required"))?;
+            let owner = crate::remote::parse_discovery_owner_id(owner_raw).map_err(HostError::new)?;
+            let seq = opts.get("seq").and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))).ok_or_else(|| HostError::new("seq must be a non-negative integer"))?;
+            Ok(async move {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(crate::remote::check_ssh_config_equivalence(&alias, &spec, owner, seq));
+                });
+                let res = rx.recv().await.map_err(|e| HostError::new(e.to_string()))?;
+                match res {
+                    Ok(eq) => Ok(to_host(&json!(eq))),
+                    Err(e) if e == crate::remote::DISCOVERY_CANCELLED => {
+                        Ok(to_host(&json!({"equivalent": false, "cancelled": true, "reason": e, "diffs": []})))
+                    }
+                    Err(e) => Err(HostError::new(e)),
+                }
+            })
         })
         .async_function("remote.listDockerContainers", |_| {
             Ok(async move {
@@ -1822,7 +2124,23 @@ fn module(inst: Instance, copy: u64) -> HostModule {
 }
 
 fn remote_load_value(choices: crate::settings::ConnectionChoices) -> serde_json::Value {
-    let entries: Vec<serde_json::Value> = choices.remotes.iter().map(|r| serde_json::to_value(r).unwrap()).collect();
+    let entries: Vec<serde_json::Value> = choices
+        .remotes
+        .iter()
+        .map(|r| match r {
+            // Preserve `key: string` ("" when omitted) on `kind: "ssh"` entries so
+            // legacy consumers calling string methods like `entry.key.trim()` never throw.
+            crate::settings::RemoteEntry::Ssh { name, host, port, user, key } => json!({
+                "kind": "ssh",
+                "name": name,
+                "host": host,
+                "port": port,
+                "user": user,
+                "key": key.as_deref().unwrap_or(""),
+            }),
+            other => serde_json::to_value(other).unwrap(),
+        })
+        .collect();
     let remotes: Vec<serde_json::Value> = choices
         .remotes
         .iter()
@@ -1832,9 +2150,10 @@ fn remote_load_value(choices: crate::settings::ConnectionChoices) -> serde_json:
                 "host": host,
                 "port": port,
                 "user": user,
-                "key": key,
+                "key": key.as_deref().unwrap_or(""),
             })),
-            crate::settings::RemoteEntry::Docker { .. } => None,
+            crate::settings::RemoteEntry::Docker { .. }
+            | crate::settings::RemoteEntry::SshDocker { .. } => None,
         })
         .collect();
     let docker_remotes: Vec<serde_json::Value> = choices
@@ -1842,7 +2161,17 @@ fn remote_load_value(choices: crate::settings::ConnectionChoices) -> serde_json:
         .iter()
         .filter_map(|r| match r {
             crate::settings::RemoteEntry::Docker { .. } => Some(serde_json::to_value(r).unwrap()),
-            crate::settings::RemoteEntry::Ssh { .. } => None,
+            crate::settings::RemoteEntry::Ssh { .. }
+            | crate::settings::RemoteEntry::SshDocker { .. } => None,
+        })
+        .collect();
+    let ssh_docker_remotes: Vec<serde_json::Value> = choices
+        .remotes
+        .iter()
+        .filter_map(|r| match r {
+            crate::settings::RemoteEntry::SshDocker { .. } => Some(serde_json::to_value(r).unwrap()),
+            crate::settings::RemoteEntry::Ssh { .. }
+            | crate::settings::RemoteEntry::Docker { .. } => None,
         })
         .collect();
     let errors: Vec<serde_json::Value> = choices
@@ -1853,10 +2182,12 @@ fn remote_load_value(choices: crate::settings::ConnectionChoices) -> serde_json:
     json!({
         "remotes": remotes,
         "docker_remotes": docker_remotes,
+        "ssh_docker_remotes": ssh_docker_remotes,
         "entries": entries,
         "active_remote": choices.active_remote,
         "remote_errors": errors,
         "active_remote_error": choices.active_remote_error.map(|e| json!({"detail": e.detail, "raw_value": e.raw_value})),
+        "reconcile_state": crate::remote::current_reconcile_value(),
     })
 }
 
@@ -2878,25 +3209,59 @@ mod tests {
                     host: "10.0.0.1".into(),
                     port: 2222,
                     user: "bob".into(),
-                    key: "~/.ssh/id_prod".into(),
+                    key: Some("~/.ssh/id_prod".into()),
+                },
+                crate::settings::RemoteEntry::Ssh {
+                    name: "keyless".into(),
+                    host: "10.0.0.2".into(),
+                    port: 22,
+                    user: "carol".into(),
+                    key: None,
+                },
+                crate::settings::RemoteEntry::SshDocker {
+                    name: "prod/dev".into(),
+                    host: "10.0.0.1".into(),
+                    port: 2222,
+                    user: "bob".into(),
+                    key: None,
+                    container: "dev-box".into(),
+                    container_user: Some("1000:1000".into()),
                 },
             ],
             active_remote: Some("dev".into()),
             ..Default::default()
         };
         let loaded = remote_load_value(choices);
-        assert_eq!(loaded["remotes"], json!([{
-            "name": "prod",
-            "host": "10.0.0.1",
-            "port": 2222,
-            "user": "bob",
-            "key": "~/.ssh/id_prod",
-        }]));
+        assert_eq!(loaded["remotes"], json!([
+            {
+                "name": "prod",
+                "host": "10.0.0.1",
+                "port": 2222,
+                "user": "bob",
+                "key": "~/.ssh/id_prod",
+            },
+            {
+                "name": "keyless",
+                "host": "10.0.0.2",
+                "port": 22,
+                "user": "carol",
+                "key": "",
+            },
+        ]));
         assert_eq!(loaded["docker_remotes"], json!([{
             "kind": "docker",
             "name": "dev",
             "container": "dev-box",
             "user": "alice",
+        }]));
+        assert_eq!(loaded["ssh_docker_remotes"], json!([{
+            "kind": "ssh_docker",
+            "name": "prod/dev",
+            "host": "10.0.0.1",
+            "port": 2222,
+            "user": "bob",
+            "container": "dev-box",
+            "container_user": "1000:1000",
         }]));
         assert_eq!(loaded["entries"], json!([
             {
@@ -2913,8 +3278,216 @@ mod tests {
                 "user": "bob",
                 "key": "~/.ssh/id_prod",
             },
+            {
+                "kind": "ssh",
+                "name": "keyless",
+                "host": "10.0.0.2",
+                "port": 22,
+                "user": "carol",
+                "key": "",
+            },
+            {
+                "kind": "ssh_docker",
+                "name": "prod/dev",
+                "host": "10.0.0.1",
+                "port": 2222,
+                "user": "bob",
+                "container": "dev-box",
+                "container_user": "1000:1000",
+            },
         ]));
         assert_eq!(loaded["active_remote"], "dev");
+        assert!(loaded["reconcile_state"].is_object());
+    }
+
+    #[test]
+    fn known_agents_cache_evicts_prior_generations_and_rejects_stale_in_flight() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let cache: std::sync::Mutex<Option<SingleGenInstalledCache>> = std::sync::Mutex::new(None);
+        let conn_gen = AtomicU64::new(1);
+        let list = || vec![json!({"key": "claude", "run": ["claude"]})];
+
+        // Gen 1 populates cache for None and Some("m1")
+        let r1 = known_agents_with(
+            &cache,
+            None,
+            list(),
+            || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+            || conn_gen.load(Ordering::Acquire),
+            |_, _, _, _| Ok(vec!["claude".into()]),
+        ).unwrap();
+        assert_eq!(r1[0]["installed"], true);
+        let _ = known_agents_with(
+            &cache,
+            Some("m1".into()),
+            list(),
+            || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+            || conn_gen.load(Ordering::Acquire),
+            |_, _, _, _| Ok(vec![]),
+        ).unwrap();
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().entries.len(), 2);
+
+        // Advance through 10 generations: single-generation cache stays bounded to current generation only
+        for g in 2..=11 {
+            conn_gen.store(g, Ordering::Release);
+            let r = known_agents_with(
+                &cache,
+                None,
+                list(),
+                || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+                || conn_gen.load(Ordering::Acquire),
+                |_, _, _, _| Ok(vec![]),
+            ).unwrap();
+            assert_eq!(r[0]["installed"], false);
+            let state = cache.lock().unwrap();
+            assert_eq!(state.as_ref().unwrap().generation, g);
+            assert_eq!(state.as_ref().unwrap().entries.len(), 1);
+        }
+
+        // In-flight generation change during RPC retries once and caches only the fresh generation
+        let mut calls = 0usize;
+        let r_retry = known_agents_with(
+            &cache,
+            Some("m2".into()),
+            list(),
+            || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+            || conn_gen.load(Ordering::Acquire),
+            |_, _, _, _| {
+                calls += 1;
+                if calls == 1 {
+                    conn_gen.store(12, Ordering::Release);
+                    Ok(vec!["claude".into()]) // stale result from gen 11
+                } else {
+                    Ok(vec![]) // fresh result for gen 12
+                }
+            },
+        ).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(r_retry[0]["installed"], false);
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().generation, 12);
+
+        // Persistent generation churn across both attempts returns explicit stale error without caching
+        let stale_err = known_agents_with(
+            &cache,
+            Some("m3".into()),
+            list(),
+            || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+            || conn_gen.load(Ordering::Acquire),
+            |_, _, _, _| {
+                conn_gen.fetch_add(1, Ordering::AcqRel);
+                Ok(vec!["claude".into()])
+            },
+        ).unwrap_err();
+        assert!(stale_err.contains("connection changed"));
+        assert!(!cache.lock().unwrap().as_ref().unwrap().entries.contains_key(&Some("m3".into())));
+
+        // Failing in-flight check when generation changes retries on new generation instead of leaking old transport error
+        let mut fail_calls = 0usize;
+        let recovered = known_agents_with(
+            &cache,
+            Some("m-fail-retry".into()),
+            list(),
+            || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+            || conn_gen.load(Ordering::Acquire),
+            |_, _, _, _| {
+                fail_calls += 1;
+                if fail_calls == 1 {
+                    conn_gen.fetch_add(1, Ordering::AcqRel);
+                    Err("old ssh core killed during switch".into())
+                } else {
+                    Ok(vec!["claude".into()])
+                }
+            },
+        ).unwrap();
+        assert_eq!(fail_calls, 2);
+        assert_eq!(recovered[0]["installed"], true);
+
+        // Failing in-flight check with persistent generation churn returns stale-connection error (never old transport error)
+        let fail_stale = known_agents_with(
+            &cache,
+            Some("m-fail-churn".into()),
+            list(),
+            || (conn_gen.load(Ordering::Acquire), crate::remote::ConnectedTarget::Local, None),
+            || conn_gen.load(Ordering::Acquire),
+            |_, _, _, _| {
+                conn_gen.fetch_add(1, Ordering::AcqRel);
+                Err("old transport broken".into())
+            },
+        ).unwrap_err();
+        assert!(fail_stale.contains("connection changed"), "got: {fail_stale}");
+
+        // Stale cache-hit boundary: captured gen 100 hits cache, but current_gen() jumped to 101 before returning
+        conn_gen.store(100, Ordering::Release);
+        let _ = known_agents_with(
+            &cache,
+            None,
+            list(),
+            || (100, crate::remote::ConnectedTarget::Local, None),
+            || 100,
+            |_, _, _, _| Ok(vec!["claude".into()]),
+        ).unwrap();
+        let mut hit_attempts = 0usize;
+        let fresh_after_hit = known_agents_with(
+            &cache,
+            None,
+            list(),
+            || {
+                hit_attempts += 1;
+                if hit_attempts == 1 {
+                    (100, crate::remote::ConnectedTarget::Local, None)
+                } else {
+                    (101, crate::remote::ConnectedTarget::Local, None)
+                }
+            },
+            || 101,
+            |_, _, _, _| Ok(vec![]),
+        ).unwrap();
+        assert_eq!(hit_attempts, 2);
+        assert_eq!(fresh_after_hit[0]["installed"], false);
+    }
+
+    #[test]
+    fn publish_reconcile_state_notifies_readers_reactively() {
+        let reads = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| copies.insert(99_001, Rc::downgrade(&reads)));
+        let _ = read(&reads, "reconcile_state", |s| &s.reconcile_state);
+        assert!(!snapshot_changed(99_001));
+
+        assert!(publish_reconcile_state(json!({ "revision": 1, "status": "reconnecting", "error": null })));
+        assert!(snapshot_changed(99_001));
+        assert!(!snapshot_changed(99_001));
+
+        assert!(publish_reconcile_state(json!({ "revision": 1, "status": "reconnect_failed", "error": "Host unreachable" })));
+        assert!(snapshot_changed(99_001));
+
+        assert!(publish_reconcile_state(json!({ "revision": 1, "status": "done", "error": null })));
+        assert!(snapshot_changed(99_001));
+
+        LIVE_READS.with_borrow_mut(|copies| { copies.remove(&99_001); });
+    }
+
+    #[test]
+    fn view_discovery_owners_drop_and_allocation_race_reclaim_cleanly() {
+        let owners = ViewDiscoveryOwners::new();
+        let o1 = owners.allocate();
+        let o2 = owners.allocate();
+        assert_ne!(o1, o2);
+        // Dropping retires both owners
+        drop(owners);
+        // Calling allocate after retire_all (allocation-vs-destruction race) returns an already-retired ID
+        let owners2 = ViewDiscoveryOwners::new();
+        owners2.retire_all();
+        let late = owners2.allocate();
+        let spec = crate::remote::SshSpec {
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "alice".into(),
+            key: None,
+        };
+        assert_eq!(
+            crate::remote::list_ssh_docker_containers(&spec, late, 1).unwrap_err(),
+            crate::remote::DISCOVERY_CANCELLED
+        );
     }
 
     #[test]
