@@ -1,0 +1,45 @@
+# Proposal
+
+## Why
+
+Users running reproducible dev-container workflows on a remote Linux host currently have to choose between plain SSH (`kind: "ssh"`, connecting to a host `hc`) or local Docker (`kind: "docker"`, connecting to a container on the desktop). Adding an SSH-tunneled Docker container transport (`kind: "ssh_docker"`) — inspired by `hc-tui`'s `ssh+docker://` transport — lets `herdr-app` attach directly to `hc` inside a remote host's Docker container without running `sshd` inside the container, while also relaxing SSH private key files to optional so agent- and default-key-based SSH setups work smoothly across both `ssh` and `ssh_docker`.
+
+## What Changes
+
+- **Add `ssh_docker` remote core target (`kind: "ssh_docker"`)**:
+  - Persist `{ kind: "ssh_docker", name, host, port, user, key?, container, container_user? }` in `settings.json` under `remotes`, validating SSH fields (`user`, `host`, `port` 1–65535 default 22, optional `key`) and Docker fields (`container` and optional `container_user`).
+  - Execute single-layer non-TTY SSH commands (`ssh -T ... -- user@host "docker exec -i [-u <container_user>] <container> hc <quoted_args...>"`) for core connection, connection testing, ad-hoc `hc` commands, and core updates.
+  - Apply uniform SSH isolation across **all** app-owned SSH operations (connect, reconnect, probe/test, discovery, `ssh -G` checks, ad-hoc `hc`, and update): pass `-T`, disable askpass (`SSH_ASKPASS` removed, `SSH_ASKPASS_REQUIRE=never`), and pass `-o ControlMaster=no -o ControlPath=none` so pre-existing SSH masters for other keys/routes cannot hijack or bypass credential checks.
+  - Dynamically scrub **all** inherited local `DOCKER_*` environment variables (ASCII case-insensitive prefix match) from `ssh_docker` child processes to prevent `SendEnv` leakage (while leaving explicit user `SetEnv` directives and remote host Docker defaults under user control).
+  - Keep existing `herdr-app` reconnect behavior without `hello.core.id` drift locking.
+- **Relax SSH `key` to optional for both `ssh` and `ssh_docker`**:
+  - Allow omitting `key` (or passing `null` / `""`, normalized to `None` in `settings.json`) on both `kind: "ssh"` and `kind: "ssh_docker"` entries; when omitted, omit `-i <key>` and `-o IdentitiesOnly=yes` so OpenSSH falls back to `ssh-agent`, `~/.ssh/config`, and default keys under `BatchMode=yes` with askpass disabled.
+  - Preserve full backward compatibility with existing `settings.json` entries that specify `key`.
+- **Fix remote program shell detection (`src/programs.rs`) and single-generation cache isolation (`src/mods.rs`) for primary and sub-machine checks**:
+  - Atomically capture `(connection_generation, target, wsl_distro)` across every connection-publication path, route **both** primary (`machine == None`) and sub-machine (`machine == Some(m)`) checks explicitly through that captured target (preserving WSL-aware local command routing for local targets and `powershell.exe` fallback for Windows sub-machines on structured missing-`sh` errors, while falling back to local desktop detection ONLY on `machine == None` structured missing-`sh` errors), retain only the current generation in `known_agents`'s cache, and re-verify generation before both caching and returning.
+- **Update `+ Add a Remote` dialog to 3 tabs (`SSH` | `Docker` | `SSH + Docker`) with ordered full-output `ssh -G` equivalence verification, race-safe owner-reclaimed discovery, and atomic host commit/reconcile coordination**:
+  - Combine a fail-closed `~/.ssh/config` allowlist (`{HostName, User, Port, IdentityFile}`) with off-UI-thread, cancellable ordered full-output `ssh -G` comparison using exact runtime flags and OS-scoped group/job containment (preserving exact cross-key record order, normalizing only the `host` CLI-echo metadata record and verifying exact ordered expanded `identityfile`/`certificatefile` lists for deliberate single-key `IdentitiesOnly=yes` narrowing while failing closed on any extra literal identity/certificate or any other differing directive).
+  - `SSH + Docker` tab lists saved SSH remotes and `~/.ssh/config` hosts alongside manual `Target (account@IP:port)` + optional `Key file` input; selecting a verified SSH host runs remote `docker ps` and per-container `hc --version` probes through an owner-scoped, race-safe Rust `DiscoveryCoordinator` with host-bound view lifetime retirement (reclaiming owners even on external overlay destruction), global limit of 2 concurrent app-initiated SSH discovery/probe processes, and 15s post-permit execution timeout with retryable errors on throttling or slowness.
+  - Serialize **all** host settings mutations (including legacy non-reconciling calls) through a `mutation_in_progress` + off-UI-thread `Condvar` wait and monotonic `desired_revision` under `REMOTE_MUTATION_LOCK -> PUBLISH_LOCK -> REMOTE_RECONCILE` with non-blocking UI-thread compare-and-publish; track explicit `revision_kind: Legacy | Coordinated` so `RefreshFailed` keeps the reconnect/publish gate closed until retried or superseded, carry forward reconnect needs against the live installed target, hand off active `PendingRefresh`/`PendingReconnect`/`Reconnecting` switches across interleaved legacy mutations while marking failed prior revisions `Superseded` on later standalone legacy writes, transition to `Done` only after matching-revision publication or confirmed sync, and expose reactive `remote.reconcileState()` backed by the mod snapshot so mounted Settings / Add Remote views automatically re-render on async transitions.
+- **Update Settings → Remote, Setup screen, Sidebar/Status mods, Iconography, Docs, and Mod API**:
+  - Add a dedicated Lucide-style `ssh-docker.svg` icon (cube above network node stem) in `defaults/frame/settings/` and `defaults/mods/workspace-chrome/`.
+  - Render `ssh_docker` rows in Settings → Remote with `ssh-docker.svg`, subtitle `ssh+docker://user@host:port/[container_user@]container`, and inline Edit / Delete / Test connection support; update SSH inline Edit and display for optional `key`.
+  - Add `SSH + Docker` as a 3rd tab in the Setup remote form (`src/setup.rs`), update `Need::Fix` copyable commands with shell-explicit quoting (POSIX `sh` on Unix, PowerShell single-quoted literals on Windows) and faithful SSH flags (`-i` + `-o IdentitiesOnly=yes` whenever any key is configured), and update desktop file upload notices (`src/terminal.rs`) for `ssh_docker`.
+  - **Core & Shared Mod API addition (blocks implementation pending maintainer approval per `AGENTS.md`)**: `remote` is an unreleased capability absent from `api/released/herdr.d.ts`, but widening `remote.current().kind` (`"ssh" | "docker" | "ssh_docker"`), adding `remote.newDiscoveryOwner` / `remote.listSshDockerContainers` / `remote.cancelDiscovery` / `remote.checkSshConfigEquivalence` / `remote.reconcileState` / `remote.reconcileRetry` and opt-in `{ reconcile: true }`, and adding `ssh_docker` entries to `remote.load().entries` changes `api/herdr.d.ts` (while preserving `key: string` (`""` when omitted) on `ssh` entries in both `remotes` and `entries`). Sync `defaults/herdr.d.ts`, `api/herdr.d.ts` (`just api-update`), `defaults/AGENTS.md`, and `src/SKILL.md` only after explicit maintainer approval.
+
+## Capabilities
+
+### New Capabilities
+
+<!-- None; this extends the existing remote-core capability. -->
+
+### Modified Capabilities
+
+- `remote-core`: Add `kind: "ssh_docker"` remote core registry, transport, validation, testing, remote program shell detection (preserving WSL local routing and Windows sub-machine fallback) and single-generation cache isolation, updates, Setup, Settings → Remote, 3-tab `+ Add a Remote` with ordered full-output `ssh -G` config equivalence verification, owner-scoped cancellable SSH container discovery/probing, and atomic host commit/refresh/reconnect lifecycle tracking, sidebar/status icon indicator, and mod APIs; relax `key` from required to optional on `kind: "ssh"` (and `kind: "ssh_docker"`).
+
+## Impact
+
+- **Rust core (`src/`)**: `src/settings.rs`, `src/remote.rs`, `src/programs.rs`, `src/setup.rs`, `src/mods.rs`, `src/terminal.rs`, `src/window.rs`, `src/mods/render_tests.rs`.
+- **Frame & Mods (`defaults/`)**: `defaults/frame/remote-add/main.js`, `defaults/frame/settings/pages/remote.js`, `defaults/frame/settings/ui.js`, `defaults/frame/settings/ssh-docker.svg`, `defaults/mods/workspace-chrome/ssh-docker.svg`, `defaults/mods/sheet-side/spaces.js`, `defaults/mods/spaces/main.js`, `defaults/mods/workspace-status/main.js`.
+- **Mod API & Docs**: `defaults/herdr.d.ts`, `api/herdr.d.ts` (via `just api-update`; implementation gated on explicit maintainer signoff per `AGENTS.md`), `defaults/AGENTS.md`, `src/SKILL.md`.
+- **Tests & Verification**: Rust unit/integration/render tests (`src/settings.rs`, `src/remote.rs`, `src/programs.rs`, `src/setup.rs`, `src/mods.rs`, `src/terminal.rs`, `src/window.rs`, `src/mods/render_tests.rs`), Bun UI/race tests (`scripts/remote-add.test.ts`, `scripts/spaces.test.ts`), Linux headless sandbox UI check (`scripts/sandbox`), and Windows/macOS platform verification.
